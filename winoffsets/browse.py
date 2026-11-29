@@ -271,7 +271,7 @@ def pull(
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
     for view in details(cfg, db, update):
-        if (modules and view.module not in modules) or not view.sha256:
+        if (modules and not any(m in view.module for m in modules)) or not view.sha256:
             continue
         binary = db.binary(view.sha256)
         if binary["timestamp"] is None or binary["image_size"] is None:

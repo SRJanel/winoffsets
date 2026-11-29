@@ -99,14 +99,14 @@ class Browser(App):
         if self.current is None:
             return
         for view in browse.details(self.cfg, self.db, self.current):
-            note = f"not re-shipped; from {view.carried_from}" if view.carried_from else ""
+            note = f"not in this update; file from {view.carried_from}" if view.carried_from else ""
             if view.state != "ok":
                 note = {"new": "not resolved yet (press r)"}.get(
                     view.state, view.detail or view.state)
             elif view.stale:
                 note = "offsets.toml changed since; values may be incomplete (press r)"
             elif view.verified == 0:
-                note = "; ".join(filter(None, [note, "look-alike copy"]))
+                note = "; ".join(filter(None, [note, "read from a twin file (other version number)"]))
             table.add_row(Text(view.module, style="bold"), view.version or "", note)
             for o in view.offsets:
                 source = "pattern" if o["source"] == "scan" else o["source"]

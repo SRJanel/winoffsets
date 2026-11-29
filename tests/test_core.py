@@ -221,8 +221,15 @@ class CommandLineTests(Fixture):
     def test_a_build_alone_shows_its_offsets(self):
         code, out, _ = self.run_cli("19045.900")
         self.assertEqual(code, 0)
-        self.assertIn("19041.900 / 19045.900", out)
+        self.assertTrue(out.startswith("19045.900 "))  # the build asked for comes first
+        self.assertIn("Same update and files: 19041.900 (file versions say 19041)", out)
         self.assertIn("Plain", out)
+
+    def test_a_name_that_is_not_tracked_says_where_to_add_it(self):
+        code, out, err = self.run_cli("19045.900", "-n", "nosuchname")
+        self.assertEqual(code, 1)
+        self.assertNotIn("demo.dll", out)
+        self.assertIn("offsets.toml", err)
 
     def test_name_filter_and_latest(self):
         _, out, _ = self.run_cli("19041", "latest", "-n", "member")

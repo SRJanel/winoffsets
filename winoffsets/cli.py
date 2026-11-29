@@ -24,8 +24,8 @@ def _pick(updates: list[browse.Update], query: str) -> browse.Update | None:
     if "latest" in (w.lower() for w in words):  # "20348 latest": the newest match
         rest = " ".join(w for w in words if w.lower() != "latest")
         newest = browse.latest(browse.search(updates, rest))
-        if len({u.edition for u in newest}) == 1:
-            return newest[0]
+        if len({u.line for u in newest}) == 1:
+            return max(newest, key=lambda u: (u.released, u.ubr or 0))
         matches = sorted(newest, key=lambda u: u.released, reverse=True)
     else:
         matches = browse.search(updates, query)
@@ -146,12 +146,22 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             }
         print(json.dumps(data, indent=1))
         return 0
-    print(f"{' / '.join(browse.builds(cfg, update))}  {update.kb}  {update.released}  "
-          f"{update.edition}")
-    for view in views:
-        if names and not view.offsets:
-            continue
-        note = f"  [not re-shipped; from {view.carried_from}]" if view.carried_from else ""
+    same = browse.builds(cfg, update)
+    asked = next((b for b in same if b in args.query), same[-1])
+    print(f"{asked}  {update.kb}  {update.released}  {update.edition}")
+    if len(same) > 1:
+        print(f"Same update and files: {', '.join(b for b in same if b != asked)} "
+              f"(file versions say {update.line})")
+    shown = [v for v in views if v.offsets or not names]
+    if not shown:
+        what = (f"No tracked module matches {', '.join(args.module)}." if not views
+                else f"No tracked name contains {' or '.join(args.name)}.")
+        print(f"\n{what} What is tracked is listed in offsets.toml: add the module or "
+              "the name there and run this again.", file=sys.stderr)
+        return 1
+    for view in shown:
+        note = (f"  [this update does not replace it; file from {view.carried_from}]"
+                if view.carried_from else "")
         state = "" if view.state == "ok" else f"  [{view.state}: {view.detail}]"
         if view.state == "new":
             state = f"  [not resolved yet: run 'update {update.build.split()[0]}']"
@@ -159,8 +169,8 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             state = ("  [offsets.toml changed since these were resolved: "
                      f"run 'update {update.build.split()[0]}']")
         elif view.state == "ok" and view.verified == 0:
-            state = "  [resolved from a look-alike copy]"
-        print(f"\n{view.module}  {view.version or '?'}{note}{state}")
+            state = "  [read from a twin file with another version number]"
+        print(f"\n{view.module}  {view.version or '(version not in the index)'}{note}{state}")
         for o in view.offsets:
             bits = f"  bits {o['bits']}" if o["bits"] else ""
             source = "pattern" if o["source"] == "scan" else o["source"]
@@ -173,9 +183,13 @@ def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     if update is None:
         return 1
     modules = [m.lower() for m in args.module] or None
-    for path in browse.pull(cfg, db, update, Path(args.out), modules, args.pdb):
+    files = browse.pull(cfg, db, update, Path(args.out), modules, args.pdb)
+    for path in files:
         print(path)
-    return 0
+    if not files:
+        print("Nothing to download: no tracked module matches, or the file is not on the "
+              "symbol server.", file=sys.stderr)
+    return 0 if files else 1
 
 
 def cmd_export(cfg: Config, db: DB, args: argparse.Namespace) -> int:
