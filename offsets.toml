@@ -1,0 +1,619 @@
+# winoffsets configuration.
+#
+# [modules."<file name>"] lists what to resolve for each Windows binary.
+# Add a module or an offset here, then run `python -m winoffsets update`:
+# only the affected binaries are resolved again.
+#
+#   symbols — public symbols, resolved to RVAs from Microsoft's PDBs.
+#             Write the plain name; C++ decoration is handled for you.
+#             "Stored = NameA | NameB" tries several PDB names in order and
+#             stores the first one found under the name "Stored".
+#   fields  — "Struct.Member" byte offsets (unions and bitfields supported).
+#   scan    — optional byte-pattern fallback for symbols missing from the PDB.
+#             Only used when the PDB lookup fails, and only accepted when all
+#             matches agree on one target.  pattern: hex bytes, ?? = wildcard.
+#             disp_offset: position of the RIP-relative displacement relative
+#             to the match (default: right after the pattern).
+
+[settings]
+database       = "winoffsets.db"
+cache_dir      = "cache"     # downloaded PEs/PDBs (symbol-store layout)
+cache_limit_gb = 10          # oldest files are evicted above this size
+
+
+# ── Windows editions ───────────────────────────────────────────────────
+# label: version label used by the Winbindex index.
+# build: build number winver shows.  line: build number the binaries carry
+# (editions sharing a line receive the same cumulative updates).
+
+[[editions]]
+label = "11-26H1"
+name  = "Windows 11 26H1"
+build = 28000
+
+[[editions]]
+label = "11-26H2"
+name  = "Windows 11 26H2"
+build = 26300
+line  = 26100
+released = "2026-09-29"
+
+[[editions]]
+label = "11-25H2"
+name  = "Windows 11 25H2"
+build = 26200
+line  = 26100
+released = "2025-09-30"
+
+[[editions]]
+label   = "11-24H2"
+name    = "Windows 11 24H2"
+build   = 26100
+aliases = ["Server 2025"]
+
+[[editions]]
+label = "11-23H2"
+name  = "Windows 11 23H2"
+build = 22631
+line  = 22621
+released = "2023-10-31"
+
+[[editions]]
+label = "11-22H2"
+name  = "Windows 11 22H2"
+build = 22621
+
+# Server 2022 has no client twin in Winbindex: its update packages are
+# downloaded from the Microsoft Update Catalog instead (one at a time, ~0.5 GB
+# each, deleted after the module files are read).
+# media: installation ISO holding the files that no update ever replaced.
+# It is downloaded (5.6 GB) only when a module was never read from it, then
+# deleted. A copy saved under iso/ with the same file name is used instead.
+[[editions]]
+label         = "server-2022"
+name          = "Windows Server 2022"
+build         = 20348
+catalog_title = "server operating system"
+media         = "https://software-static.download.prss.microsoft.com/sg/download/20348.169.210806-2348.fe_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso"
+
+# Servers that share a client line: the index covers the updates both receive,
+# the ones released for the server only are read from their packages.
+[[editions]]
+label         = "server-2025"
+name          = "Windows Server 2025"
+build         = 26100
+catalog_title = "server operating system version 24H2"
+
+[[editions]]
+label         = "server-2019"
+name          = "Windows Server 2019"
+build         = 17763
+catalog_title = "Windows Server 2019"
+
+[[editions]]
+label         = "server-2016"
+name          = "Windows Server 2016"
+build         = 14393
+catalog_title = "Windows Server 2016"
+
+[[editions]]
+label         = "server-23h2"
+name          = "Windows Server 23H2"
+build         = 25398
+catalog_title = "server operating system"
+history_url   = "https://support.microsoft.com/en-us/topic/windows-server-version-23h2-update-history-68c851ff-825a-4dbc-857b-51c5aa0ab248"
+
+[[editions]]
+label = "11-21H2"
+name  = "Windows 11 21H2"
+build = 22000
+
+[[editions]]
+label = "22H2"
+name  = "Windows 10 22H2"
+build = 19045
+line  = 19041
+released = "2022-10-18"
+
+[[editions]]
+label = "21H2"
+name  = "Windows 10 21H2"
+build = 19044
+line  = 19041
+released = "2021-11-16"
+
+[[editions]]
+label = "21H1"
+name  = "Windows 10 21H1"
+build = 19043
+line  = 19041
+released = "2021-05-18"
+
+[[editions]]
+label = "20H2"
+name  = "Windows 10 20H2"
+build = 19042
+line  = 19041
+released = "2020-10-20"
+
+[[editions]]
+label = "2004"
+name  = "Windows 10 2004"
+build = 19041
+
+[[editions]]
+label = "1909"
+name  = "Windows 10 1909"
+build = 18363
+line  = 18362
+released = "2019-11-12"
+
+[[editions]]
+label = "1903"
+name  = "Windows 10 1903"
+build = 18362
+
+[[editions]]
+label   = "1809"
+name    = "Windows 10 1809"
+build   = 17763
+aliases = ["Server 2019"]
+
+[[editions]]
+label = "1803"
+name  = "Windows 10 1803"
+build = 17134
+
+[[editions]]
+label = "1709"
+name  = "Windows 10 1709"
+build = 16299
+
+[[editions]]
+label = "1703"
+name  = "Windows 10 1703"
+build = 15063
+
+[[editions]]
+label   = "1607"
+name    = "Windows 10 1607"
+build   = 14393
+aliases = ["Server 2016"]
+
+[[editions]]
+label = "1511"
+name  = "Windows 10 1511"
+build = 10586
+
+[[editions]]
+label = "1507"
+name  = "Windows 10 1507"
+build = 10240
+
+
+# ── ntoskrnl.exe — kernel ──────────────────────────────────────────────
+
+[modules."ntoskrnl.exe"]
+symbols = [
+    # code integrity callbacks, GUI system call table, driver load history
+    "SeCiCallbacks", "KeServiceDescriptorTableShadow",
+    "MmUnloadedDrivers", "MmLastUnloadedDriver",      # not in 1507
+    "PiDDBCacheTable", "PiDDBLock",
+    # process/handle, registry, debugger and callback roots used by memory forensics
+    "PspCidTable", "CmpHiveListHead", "KdDebuggerDataBlock", "PsLoadedModuleResource",
+    "KiNmiCallbackListHead", "KeBugCheckCallbackListHead", "ObpTypeDirectoryObject",
+    # Callback arrays
+    "PspCreateProcessNotifyRoutine",
+    "PspCreateThreadNotifyRoutine",
+    "PspLoadImageNotifyRoutine",
+    "PspNotifyEnableMask",
+    "CallbackListHead",
+    "IopNotifyShutdownQueueHead",
+    # Type objects
+    "PsProcessType",
+    "PsThreadType",
+    "IoDriverObjectType",
+    "ObTypeIndexTable",
+    "ObHeaderCookie",
+    "ObpRootDirectoryObject",
+    # Process / module enumeration
+    "PsActiveProcessHead",
+    "PsInitialSystemProcess",
+    "PsLoadedModuleList",
+    # Syscalls
+    "KeServiceDescriptorTable",
+    "KiServiceTable",
+    "KiSystemCall64",
+    "KiSystemServiceRepeat",
+    # Memory management
+    "MmPfnDatabase",
+    "MmSystemRangeStart",
+    "MmHighestUserAddress",
+    "MmUserProbeAddress",
+    "PoolBigPageTable",
+    "PoolBigPageTableSize",
+    "MiGetPteAddress",
+    "MiGetPdeAddress",
+    # HAL
+    "HalDispatchTable",
+    "HalPrivateDispatchTable",
+    "HalpLMStub",
+    # Per-CPU, security, ETW
+    "KiProcessorBlock",
+    "SeExports",
+    "EtwThreatIntProvRegHandle",
+    "EtwpDebuggerData",
+]
+fields = [
+    "_ETHREAD.Cid", "_ETHREAD.ThreadListEntry", "_KTHREAD.TrapFrame", "_KTHREAD.Teb",
+    "_KPROCESS.InstrumentationCallback", "_EPROCESS.Flags", "_TOKEN.IntegrityLevelIndex",
+    "_EPROCESS.ImageFilePointer", "_EPROCESS.WoW64Process",      # not in 1507
+    "_OBJECT_TYPE.CallbackList",
+    "_OBJECT_HEADER.TypeIndex",
+    "_OBJECT_HEADER.Body",
+    "_EPROCESS.UniqueProcessId",
+    "_EPROCESS.InheritedFromUniqueProcessId",
+    "_EPROCESS.ImageFileName",
+    "_EPROCESS.ActiveProcessLinks",
+    "_EPROCESS.Peb",
+    "_EPROCESS.ThreadListHead",
+    "_EPROCESS.ObjectTable",
+    "_EPROCESS.VadRoot",
+    "_EPROCESS.SectionObject",
+    "_EPROCESS.CreateTime",
+    "_EPROCESS.Token",
+    "_EPROCESS.Protection",
+    "_EPROCESS.SignatureLevel",
+    "_EPROCESS.SectionSignatureLevel",
+    "_EPROCESS.MitigationFlags",
+    "_EPROCESS.MitigationFlags2",
+    "_KPROCESS.DirectoryTableBase",
+    "_KTHREAD.PreviousMode",
+    "_KTHREAD.Process",
+    "_KTHREAD.ApcState",
+    "_KTHREAD.InitialStack",
+    "_KTHREAD.StackBase",
+    "_KTHREAD.StackLimit",
+    "_ETHREAD.StartAddress",
+    "_ETHREAD.Win32StartAddress",
+    "_TOKEN.Privileges",
+    "_ETW_GUID_ENTRY.Guid",
+    "_ETW_GUID_ENTRY.ProviderEnableInfo",
+    "_ETW_GUID_ENTRY.RegListHead",
+    "_ETW_REG_ENTRY.GuidEntry",
+    "_ETW_REG_ENTRY.Callback",
+    "_ETW_REG_ENTRY.CallbackContext",
+    "_TRACE_ENABLE_INFO.IsEnabled",
+    "_TRACE_ENABLE_INFO.Level",
+    "_TRACE_ENABLE_INFO.MatchAnyKeyword",
+    "_TRACE_ENABLE_INFO.MatchAllKeyword",
+    "_HANDLE_TABLE.TableCode",
+    "_HANDLE_TABLE_ENTRY.ObjectPointerBits",
+    "_KPCR.Prcb",
+    "_KPRCB.CurrentThread",
+]
+
+
+# ── LSASS credential providers ─────────────────────────────────────────
+
+[modules."lsasrv.dll"]
+symbols = [
+    # keys and IV protecting credentials held in LSASS memory
+    "hAesKey", "h3DesKey", "InitializationVector",
+    "LogonSessionList",
+    "LogonSessionListCount",
+    "LogonSessionListLock",
+    "LsaInitializeProtectedMemory",
+]
+
+# Table of LSA logon sessions (the entry point for credential research in
+# lsass).  All three match the code that picks a bucket: index * 16 + table.
+#   shl rax, 4 ; lea rcx, [LogonSessionList] ; add rax, rcx ; mov rcx, [rax]
+[[modules."lsasrv.dll".scan]]
+name        = "LogonSessionList"
+pattern     = "48 C1 E0 04 48 8D 0D ?? ?? ?? ?? 48 03 C1 48 8B 08"
+disp_offset = 7
+
+#   lea rcx, [LogonSessionList] ; shl r15, 4 ; add r15, rcx      (Server 23H2, 11 26H1)
+[[modules."lsasrv.dll".scan]]
+name        = "LogonSessionList"
+pattern     = "48 8D 0D ?? ?? ?? ?? 49 C1 E7 04 4C 03 F9"
+disp_offset = 3
+
+#   lea r15, [LogonSessionList] ; shl rax, 4 ; add r15, rax      (11 26H1, late builds)
+[[modules."lsasrv.dll".scan]]
+name        = "LogonSessionList"
+pattern     = "4C 8D 3D ?? ?? ?? ?? 48 C1 E0 04 4C 03 F8"
+disp_offset = 3
+
+[modules."msv1_0.dll"]
+symbols = [
+    "NlpActiveLogonListAnchor",
+]
+
+[modules."wdigest.dll"]
+symbols = [
+    "l_LogSessList",
+    "l_LogSessCritSect",
+    "g_IsCredGuardEnabled",
+    "g_fParameter_UseLogonCredential",
+    "SpAcceptCredentials",
+]
+
+# Head of the list of WDigest logon sessions (where cleartext credentials are
+# cached).  The PDB has it; these patterns cover builds whose PDB Microsoft
+# has not published.  `python -m winoffsets scans` checks them against every
+# build that does have a PDB.
+# Both match the code that links a new session at the head of the list.
+#   mov [rax+8], rbx ; mov eax, 1 ; mov [l_LogSessList], rbx      (1803 and later)
+[[modules."wdigest.dll".scan]]
+name        = "l_LogSessList"
+pattern     = "48 89 58 08 B8 01 00 00 00 48 89 1D ?? ?? ?? ??"
+disp_offset = 12
+
+#   mov [l_LogSessList], rbx ; mov dword ptr [rdi], 1             (1507 to 1709)
+[[modules."wdigest.dll".scan]]
+name        = "l_LogSessList"
+pattern     = "48 89 1D ?? ?? ?? ?? C7 07 01 00 00 00"
+disp_offset = 3
+
+[modules."tspkg.dll"]
+symbols = ["TSGlobalCredTable"]
+
+[modules."kerberos.dll"]
+symbols = ["KerbGlobalLogonSessionTable"]
+
+[modules."cloudap.dll"]
+symbols = ["g_LogonSessionList"]
+
+[modules."dpapisrv.dll"]
+symbols = ["g_MasterKeyCacheList"]
+
+
+# ── Code integrity / filter manager ────────────────────────────────────
+
+[modules."ci.dll"]
+symbols = [
+    "g_KernelHashBucketList", "g_HashCacheLock",   # cache of verified driver hashes
+    "g_CiOptions",
+    "CiValidateImageHeader",
+    "CiValidateImageData",
+    "CipInitialize",
+]
+
+[modules."fltmgr.sys"]
+symbols = ["FltGlobals"]
+fields = [
+    "_FLTP_FRAME.AttachedVolumes",
+    "_FLTP_FRAME.RegisteredFilters",
+    "_FLTP_FRAME.FrameID",
+    "_FLT_FILTER.InstanceList",
+    "_FLT_FILTER.Name",
+    "_FLT_FILTER.Operations",
+    "_FLT_INSTANCE.FilterLink",
+    "_FLT_INSTANCE.Volume",
+    "_FLT_INSTANCE.CallbackNodes",
+    "_FLT_INSTANCE.Filter",
+    "_FLT_VOLUME.DeviceObject",
+    "_FLT_VOLUME.InstanceList",
+    "_FLT_VOLUME.FrameZeroVolume",
+    "_CALLBACK_NODE.PreOperation",
+    "_CALLBACK_NODE.PostOperation",
+    "_CALLBACK_NODE.Flags",
+    "_FLT_RESOURCE_LIST_HEAD.rList",
+    "_FLT_RESOURCE_LIST_HEAD.rCount",
+    "_FLT_OPERATION_REGISTRATION.MajorFunction",
+    "_FLT_OPERATION_REGISTRATION.PreOperation",
+    "_FLT_OPERATION_REGISTRATION.PostOperation",
+    "_GLOBALS.FrameList",
+    "_FLTP_FRAME.Links",
+    "_FLT_OBJECT.PrimaryLink",
+    "_FLT_FILTER.DriverObject",
+    "_DRIVER_OBJECT.DriverInit",
+]
+
+# Patterns below were mined from the builds that have a PDB: each is the byte
+# context of an instruction referencing the symbol, kept only if it gives the
+# PDB address on every build where it matches. Check them with `scans`.
+
+[[modules."ci.dll".scan]]
+name        = "CiValidateImageHeader"
+pattern     = "48 8D 05 ?? ?? ?? ?? 48 89 43 20 48"
+disp_offset = 3
+
+[[modules."ci.dll".scan]]
+name        = "CiValidateImageHeader"
+pattern     = "48 8D 05 ?? ?? ?? ?? 48 89 47 20 48"
+disp_offset = 3
+
+[[modules."ci.dll".scan]]
+name        = "CiValidateImageData"
+pattern     = "48 89 43 20 48 8D 05 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."ci.dll".scan]]
+name        = "CiValidateImageData"
+pattern     = "48 89 47 20 48 8D 05 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."ci.dll".scan]]
+name        = "CipInitialize"
+pattern     = "20 48 8B D6 8B CD E8 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."ci.dll".scan]]
+name        = "CipInitialize"
+pattern     = "C7 48 8B D6 8B CD E8 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."ci.dll".scan]]
+name        = "CipInitialize"
+pattern     = "8B CA 48 83 C4 28 E9 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."ci.dll".scan]]
+name        = "g_CiOptions"
+pattern     = "44 8B 05 ?? ?? ?? ?? 41 80 E0 08 41"
+disp_offset = 3
+
+[[modules."ci.dll".scan]]
+name        = "g_CiOptions"
+pattern     = "00 85 15 ?? ?? ?? ??"
+disp_offset = 3
+
+[[modules."msv1_0.dll".scan]]
+name        = "NlpActiveLogonListAnchor"
+pattern     = "4C 8D 35 ?? ?? ?? ?? 49 3B DE 74 38"
+disp_offset = 3
+
+[[modules."msv1_0.dll".scan]]
+name        = "NlpActiveLogonListAnchor"
+pattern     = "4C 8D 35 ?? ?? ?? ?? EB 14 48 8B 53"
+disp_offset = 3
+
+[[modules."msv1_0.dll".scan]]
+name        = "NlpActiveLogonListAnchor"
+pattern     = "49 89 48 10 48 8B 15 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."msv1_0.dll".scan]]
+name        = "NlpActiveLogonListAnchor"
+pattern     = "48 8D 15 ?? ?? ?? ?? 48 39 50 08 74"
+disp_offset = 3
+
+[[modules."cloudap.dll".scan]]
+name        = "g_LogonSessionList"
+pattern     = "4C 8D 0D ?? ?? ?? ?? 4C 8B C1 49 3B"
+disp_offset = 3
+
+[[modules."cloudap.dll".scan]]
+name        = "g_LogonSessionList"
+pattern     = "48 89 5B 08 48 8D 0D ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."cloudap.dll".scan]]
+name        = "g_LogonSessionList"
+pattern     = "4C 8D 05 ?? ?? ?? ?? 49 3B C8 74 17"
+disp_offset = 3
+
+[[modules."fltmgr.sys".scan]]
+name        = "FltGlobals"
+pattern     = "75 09 8B 45 43 89 05 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."fltmgr.sys".scan]]
+name        = "FltGlobals"
+pattern     = "48 8D 34 7F 48 8D 2D ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."dpapisrv.dll".scan]]
+name        = "g_MasterKeyCacheList"
+pattern     = "48 8D 0D ?? ?? ?? ?? 48 39 48 08 0F"
+disp_offset = 3
+
+[[modules."dpapisrv.dll".scan]]
+name        = "g_MasterKeyCacheList"
+pattern     = "8B 4C 24 50 48 8D 05 ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."kerberos.dll".scan]]
+name        = "KerbGlobalLogonSessionTable"
+pattern     = "8D 54 24 48 48 8D 0D ?? ?? ?? ??"
+disp_offset = 7
+
+[[modules."tspkg.dll".scan]]
+name        = "TSGlobalCredTable"
+pattern     = "10 00 00 00 48 8D 54 24 30 48 8D 0D ?? ?? ?? ??"
+disp_offset = 12
+
+# ── ntdll.dll ─────────────────────────────────────────────────────────
+# Loader and dispatcher internals that are not exported.
+#   LdrpVectorHandlerList        vectored exception handler list (VEH enumeration)
+#   LdrpDllNotificationList      DLL load notification callbacks
+#   LdrpInvertedFunctionTable(s) exception directory cache (manual mapping). The
+#                                PDBs have the singular name up to 22000 and the
+#                                plural from 22621 on; kept as two names because
+#                                the layouts are not known to be the same
+#   LdrpHandleTlsData            TLS setup for a mapped image
+#   LdrpKnownDllDirectoryHandle  handle to \KnownDlls
+#   g_ShimsEnabled, g_pfnSE_DllLoaded   shim engine hooks (early cascade injection)
+[modules."ntdll.dll"]
+symbols = [
+    "LdrpVectorHandlerList", "LdrpDllNotificationList",
+    "LdrpInvertedFunctionTable", "LdrpInvertedFunctionTables",
+    "RtlInsertInvertedFunctionTable", "LdrpHandleTlsData",
+    "LdrpKnownDllDirectoryHandle", "LdrpHashTable", "LdrpModuleBaseAddressIndex",
+    "g_ShimsEnabled", "g_pfnSE_DllLoaded",
+    "LdrpLoaderLock", "RtlpLFHKey",
+    "RtlpHpHeapGlobals",          # segment heap, 1803 and later
+]
+fields = [
+    "_PEB.KernelCallbackTable",
+    "_LDR_DATA_TABLE_ENTRY.DdagNode", "_LDR_DATA_TABLE_ENTRY.HashLinks",
+    "_LDR_DATA_TABLE_ENTRY.BaseAddressIndexNode", "_LDR_DATA_TABLE_ENTRY.TlsIndex",
+]
+
+# ── netio.sys ─────────────────────────────────────────────────────────
+# gWfpGlobal: root of the Windows Filtering Platform state, from which the
+# registered callouts (network filtering drivers) are reached.
+[modules."netio.sys"]
+symbols = ["gWfpGlobal"]
+
+# ── rpcrt4.dll ────────────────────────────────────────────────────────
+# GlobalRpcServer: root of the RPC runtime's server state (registered
+# interfaces and endpoints of a process), as walked by RpcView.
+[modules."rpcrt4.dll"]
+symbols = ["GlobalRpcServer"]
+
+# ── combase.dll ───────────────────────────────────────────────────────
+# COM runtime tables and process security state, as read by OleViewDotNet.
+# This PDB carries type information, so members can be tracked too.
+[modules."combase.dll"]
+symbols = [
+    "gSecDesc", "gLocalMid", "g_pMTAEmptyCtx", "gpsaSecurity", "gpsaCurrentProcess",
+    "gIPIDTbl", "gOXIDTbl", "gOIDTable", "gMIDTbl", "gResolver",
+    "CIPIDTable::_palloc = ?_palloc@CIPIDTable@@0VCPageAllocator@@A",
+    "CProcessSecret::s_guidOle32Secret = ?s_guidOle32Secret@CProcessSecret@@0U_GUID@@A",
+    "CProcessSecret::s_fSecretInit = ?s_fSecretInit@CProcessSecret@@0HA",
+]
+fields = [
+    "tagIPIDEntry.pNextIPID", "tagIPIDEntry.dwFlags", "tagIPIDEntry.ipid", "tagIPIDEntry.iid",
+    "tagIPIDEntry.pStub", "tagIPIDEntry.pOXIDEntry", "tagIPIDEntry.cStrongRefs",
+]
+
+# ── win32k.sys ────────────────────────────────────────────────────────
+# GUI system call table (the "shadow" table), its size and argument table.
+[modules."win32k.sys"]
+symbols = ["W32pServiceTable", "W32pServiceLimit", "W32pArgumentTable"]
+
+# ── cryptdll.dll ──────────────────────────────────────────────────────
+# Kerberos encryption-type table: the handlers the skeleton key technique
+# replaces, and what a check for it has to inspect.
+[modules."cryptdll.dll"]
+symbols = ["CSystems", "cCSystems", "CDLocateCSystem"]
+
+# ── termsrv.dll ───────────────────────────────────────────────────────
+# Remote Desktop session and licensing policy: the functions and flags that
+# multi-session patches (RDP Wrapper, mimikatz ts::multirdp) modify.
+[modules."termsrv.dll"]
+symbols = [
+    "CDefPolicy::Query = ?Query@CDefPolicy@@UEAAJPEAH@Z",
+    "CSLQuery::Initialize = ?Initialize@CSLQuery@@SAJXZ",
+    "CSLQuery::IsLicenseTypeLocalOnly = ?IsLicenseTypeLocalOnly@CSLQuery@@SAJAEAU_GUID@@PEAH@Z",
+    "CSessionArbitrationHelper::IsSingleSessionPerUserEnabled = ?IsSingleSessionPerUserEnabled@CSessionArbitrationHelper@@UEAAJPEAH@Z",
+    "CEnforcementCore::GetInstanceOfTSLicense = ?GetInstanceOfTSLicense@CEnforcementCore@@UEAAJAEAU_GUID@@PEAPEAVITSLicense@@@Z",
+    "CSLQuery::bServerSku = ?bServerSku@CSLQuery@@0HA",
+    "CSLQuery::bRemoteConnAllowed = ?bRemoteConnAllowed@CSLQuery@@0HA",
+    "CSLQuery::bFUSEnabled = ?bFUSEnabled@CSLQuery@@0HA",
+    "CSLQuery::bAppServerAllowed = ?bAppServerAllowed@CSLQuery@@0HA",
+    "CSLQuery::bMultimonAllowed = ?bMultimonAllowed@CSLQuery@@0HA",
+    "CSLQuery::bInitialized = ?bInitialized@CSLQuery@@0HA",
+    "CSLQuery::lMaxUserSessions = ?lMaxUserSessions@CSLQuery@@0JA",
+    "CSLQuery::ulMaxDebugSessions = ?ulMaxDebugSessions@CSLQuery@@0KA",
+]
+
+# ── wevtsvc.dll ───────────────────────────────────────────────────────
+# Event Log service: the function every event passes through before it is
+# written (patched by mimikatz event::drop; worth an integrity check).
+[modules."wevtsvc.dll"]
+symbols = ["Channel::ActualProcessEvent = ActualProcessEvent"]

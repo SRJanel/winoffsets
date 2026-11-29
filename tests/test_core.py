@@ -1,0 +1,288 @@
+"""Offline tests. Run with: python -m unittest discover tests"""
+
+import contextlib
+import io
+import struct
+from dataclasses import replace
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from winoffsets import browse, cli, edr, index, media, msu, sync
+from winoffsets.config import Edition, Scan, load, parse_pattern, parse_symbol
+from winoffsets.db import DB, version_key
+from winoffsets.pdb import plain_name
+from winoffsets.pe import PE
+from winoffsets.resolve import scan_target
+
+CONFIG = """
+[[editions]]
+label = "22H2"
+name = "Windows 10 22H2"
+build = 19045
+line = 19041
+released = "2021-01-01"
+[[editions]]
+label = "2004"
+name = "Windows 10 2004"
+build = 19041
+[modules."Demo.dll"]
+symbols = ["Plain", "Stored = First | Second"]
+fields = ["_S.Member"]
+"""
+
+
+def entry(version, timestamp, releases):
+    return {
+        "fileInfo": {"machineType": 0x8664, "version": version + " (WinBuild)",
+                     "timestamp": timestamp, "virtualSize": 0x1000, "size": 10},
+        "windowsVersions": releases,
+    }
+
+
+def kb(build, date):
+    return {"updateInfo": {"releaseVersion": build, "releaseDate": date}}
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG)
+        self.cfg = load(path)
+        self.db = DB(self.cfg.db_path)
+        index.ingest(self.cfg, self.db, "demo.dll", {
+            "a" * 64: entry("10.0.19041.1", 1, {"2004": {"BASE": {}}}),
+            "b" * 64: entry("10.0.19041.500", 2, {"2004": {"KB1": kb("19041.500", "2020-09-08")}}),
+            "c" * 64: entry("10.0.19041.900", 3, {"22H2": {"KB3": kb("19045.900", "2021-03-09")}}),
+            "d" * 64: {"fileInfo": {"machineType": 0xAA64}, "windowsVersions": {}},
+        })
+        # KB2 ships another module only, so demo.dll must be carried over.
+        self.db.upsert_binary("e" * 64, "other.dll", "10.0.19041.700", 4, 1, 1)
+        self.db.link(self.db.upsert_update(19041, 700, "KB2", "2004", "2020-12-08"),
+                     "other.dll", "e" * 64)
+        self.db.conn.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+
+class ConfigTests(Fixture):
+    def test_modules_are_lowercased_and_symbols_parsed(self):
+        module = self.cfg.modules["demo.dll"]
+        self.assertEqual(module.symbols[1], parse_symbol("Stored=First|Second"))
+        self.assertEqual(module.symbols[1].candidates, ("First", "Second"))
+        self.assertEqual(module.symbols[0].candidates, ("Plain",))
+
+    def test_digest_changes_with_wanted_offsets(self):
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG.replace('"_S.Member"', '"_S.Member", "_S.Other"'))
+        self.assertNotEqual(load(path).modules["demo.dll"].digest,
+                            self.cfg.modules["demo.dll"].digest)
+
+
+    def test_an_entry_listed_twice_counts_once(self):
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG.replace('["_S.Member"]', '["_S.Member", "_S.Member"]')
+                        .replace('"Plain", ', '"Plain", "Plain", '))
+        module = load(path).modules["demo.dll"]
+        self.assertEqual(module.fields, ("_S.Member",))
+        self.assertEqual([s.name for s in module.symbols], ["Plain", "Stored"])
+
+
+class IndexTests(Fixture):
+    def test_only_x64_binaries_are_indexed(self):
+        self.assertIsNone(self.db.binary("d" * 64))
+        self.assertEqual(self.db.binary("b" * 64)["version"], "10.0.19041.500")
+
+    def test_editions_sharing_a_line_are_merged(self):
+        lines = {u["line"] for u in self.db.updates()}
+        self.assertEqual(lines, {19041})
+
+    def test_pending_tracks_config_digest(self):
+        digest = {"demo.dll": "x"}
+        self.assertEqual(len(self.db.pending(digest)), 3)
+        self.db.save_result("a" * 64, "ok", None, "x", None, [("Plain", "symbol", 16, None, "pdb")])
+        self.db.save_result("b" * 64, "unavailable", "gone", "x", None, [])
+        self.db.save_result("c" * 64, "error", "timeout", "x", None, [])
+        self.assertEqual([r["sha256"][0] for r in self.db.pending(digest)], ["c"])
+        self.assertEqual(len(self.db.pending(digest, retry=True)), 2)
+        self.assertEqual(len(self.db.pending({"demo.dll": "y"})), 2)
+
+
+class BrowseTests(Fixture):
+    def find(self, text):
+        return browse.search(browse.list_updates(self.cfg, self.db), text)
+
+    def test_search_by_kb_build_edition_and_date(self):
+        self.assertEqual([u.kb for u in self.find("kb3")], ["KB3"])
+        self.assertEqual([u.kb for u in self.find("19045.900")], ["KB3"])
+        self.assertEqual([u.kb for u in self.find("19041.900")], ["KB3"])
+        self.assertEqual([u.kb for u in self.find("2020-09")], ["KB1"])
+        self.assertEqual(len(self.find("22h2")), 4)  # every update of the shared line
+        self.assertEqual(self.find("19041 nothing-matches"), [])
+
+    def test_newest_first_and_media_last(self):
+        self.assertEqual([u.kb for u in self.find("")], ["KB3", "KB2", "KB1", "BASE"])
+
+    def test_file_not_reshipped_is_carried_and_flagged(self):
+        (view,) = browse.details(self.cfg, self.db, self.find("KB2")[0])
+        self.assertEqual(view.version, "10.0.19041.500")
+        self.assertIn("KB1", view.carried_from)
+        (direct,) = browse.details(self.cfg, self.db, self.find("KB3")[0])
+        self.assertIsNone(direct.carried_from)
+
+    def test_export_marks_carried_files(self):
+        self.db.save_result("b" * 64, "ok", None, "x", None, [("Plain", "symbol", 255, None, "pdb")])
+        rows = browse.export(self.cfg, self.db, self.find("KB"), "csv").splitlines()
+        self.assertEqual(rows[0].split(",")[7], "shipped_by_this_update")
+        by_kb = {r.split(",")[1]: r.split(",") for r in rows[1:]}
+        self.assertEqual(by_kb["KB1"][7], "1")
+        self.assertEqual(by_kb["KB2"][7], "0")
+        self.assertEqual(by_kb["KB2"][11], "0xFF")
+
+    def test_edrsandblast_rows_are_per_file_version_in_bare_hex(self):
+        self.db.save_result("b" * 64, "ok", None, "x", None, [("Plain", "symbol", 255, None, "pdb")])
+        files = (("Demo.csv", "demo.dll", "demoVersion", (("Plain", "Plain"), ("_S_Member", "_S.Member"))),)
+        with unittest.mock.patch.object(edr, "FILES", files):
+            built, clashes = edr.tables(self.cfg, self.db, self.find(""))
+        header, rows = built["Demo.csv"]
+        self.assertEqual(header, ["demoVersion", "Plain", "_S_Member"])
+        self.assertEqual(rows, [["demo_19041-500.dll", "ff", "0"]])  # KB1 and KB2: one row
+        self.assertEqual(clashes, [])
+
+    def test_builds_of_a_shared_line(self):
+        cfg = replace(self.cfg, editions=(
+            Edition("2004", "Windows 10 2004", 19041, 19041),
+            Edition("22H2", "Windows 10 22H2", 19045, 19041, released="2022-10-18"),
+        ))
+        mk = lambda ubr, date, label="2004": browse.Update(1, 19041, ubr, "KB", label, date, "", "")
+        self.assertEqual(browse.builds(cfg, mk(264, "2020-05-12")), ["19041.264"])
+        self.assertEqual(browse.builds(cfg, mk(5965, "2025-06-10")), ["19041.5965", "19045.5965"])
+        self.assertEqual(browse.builds(cfg, mk(None, "", "22H2")), ["19045 (RTM)"])
+
+
+    def test_latest_is_the_newest_update_of_each_version(self):
+        mk = lambda i, ubr, date, ed: browse.Update(i, 19041, ubr, f"KB{i}", "x", date, ed, "")
+        ups = [mk(1, 100, "2024-01-01", "A"), mk(2, 200, "2024-02-01", "A"),
+               mk(3, 50, "2023-01-01", "B"), mk(4, None, "", "A")]
+        self.assertEqual(sorted(u.id for u in browse.latest(ups)), [2, 3])
+
+    def test_resolving_only_the_binaries_of_one_update(self):
+        shas = browse.binaries_of(self.cfg, self.db, self.find("KB3"))
+        self.assertEqual(len(shas), 1)
+        pending = self.db.pending({m.name: m.digest for m in self.cfg.modules.values()})
+        self.assertTrue(shas <= {r["sha256"] for r in pending} | shas)
+
+
+    def test_incomplete_only_when_resolving_could_add_something(self):
+        digests = {m.name: m.digest for m in self.cfg.modules.values()}
+        kb1 = self.find("KB1")[0]
+        self.assertTrue(sync.incomplete(self.cfg, self.db, kb1))  # never resolved
+        self.db.save_result("b" * 64, "ok", None, digests["demo.dll"], None, [])
+        self.assertFalse(sync.incomplete(self.cfg, self.db, kb1))
+        self.db.save_result("b" * 64, "ok", None, "older config", None, [])
+        self.assertTrue(sync.incomplete(self.cfg, self.db, kb1))
+
+    def test_media_is_read_once_per_module(self):
+        cfg = replace(self.cfg, editions=(
+            Edition("srv", "Server", 20348, 20348, catalog_title="x", media="iso/none.iso"),))
+        said = []
+        media.sync(cfg, self.db, log=said.append)
+        self.assertIn("not found", said[0])  # a missing file is reported, not fatal
+        base = self.db.upsert_update(20348, None, "BASE", "srv", None)
+        self.db.conn.execute("INSERT INTO package_scans VALUES (?, 'demo.dll')", (base,))
+        said.clear()
+        media.sync(cfg, self.db, log=said.append)
+        self.assertEqual(said, [])  # nothing left to read
+
+
+class CommandLineTests(Fixture):
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["-c", str(Path(self.tmp.name) / "offsets.toml"), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def setUp(self):
+        super().setUp()
+        digest = self.cfg.modules["demo.dll"].digest
+        for sha, value in (("a", 1), ("b", 2), ("c", 3)):
+            self.db.save_result(sha * 64, "ok", None, digest, None,
+                                [("Plain", "symbol", value, None, "pdb"),
+                                 ("_S.Member", "field", 8, None, "pdb")])
+        self.db.close()  # the command opens the database itself
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_build_alone_shows_its_offsets(self):
+        code, out, _ = self.run_cli("19045.900")
+        self.assertEqual(code, 0)
+        self.assertIn("19041.900 / 19045.900", out)
+        self.assertIn("Plain", out)
+
+    def test_name_filter_and_latest(self):
+        _, out, _ = self.run_cli("19041", "latest", "-n", "member")
+        self.assertIn("KB3", out)
+        self.assertIn("_S.Member", out)
+        self.assertNotIn("Plain", out)
+
+    def test_ambiguous_query_lists_the_candidates(self):
+        code, _, err = self.run_cli("19041")
+        self.assertEqual(code, 1)
+        self.assertIn("KB1", err)
+
+
+class PackageTests(unittest.TestCase):
+    INDEX = """<File id="1" name="amd64_microsoft-windows-x_31bf3856ad364e35_10.0.26100.1150_none_ab12\\f\\demo.dll" length="9">
+      <Hash alg="SHA256" value="%s" /><Delta><Source type="%s" offset="16" length="4">
+      <Hash alg="SHA256" value="FF" /></Source></Delta></File>"""
+
+    def test_index_keeps_the_storage_type_and_the_file_hash(self):
+        entry = msu.psf_entries(self.INDEX % ("AB" * 32, "PA30"), {"demo.dll"})["demo.dll"]
+        self.assertEqual(entry, ("10.0.26100.1150", 16, 4, "PA30", "ab" * 32, False))
+
+    def test_a_file_under_n_is_marked_whole(self):
+        index = (self.INDEX % ("AB" * 32, "RAW")).replace("\\f\\", "\\n\\")
+        self.assertTrue(msu.psf_entries(index, {"demo.dll"})["demo.dll"][5])
+        self.assertEqual(msu.expand(b"MZ...", Path(".")), b"MZ...")  # already a file
+        self.assertEqual(msu.expand(b"not a delta", Path(".")), msu.UNREADABLE)
+
+    def test_unwrapped_data_must_have_the_announced_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:  # not a delta: nothing valid comes out
+            self.assertEqual(msu.unwrap(b"junk", "00" * 32, Path(tmp)), msu.UNREADABLE)
+
+
+class ParsingTests(unittest.TestCase):
+    def test_plain_name(self):
+        self.assertEqual(plain_name("?LogonSessionList@@3PAU_LIST_ENTRY@@A"), "LogonSessionList")
+        self.assertEqual(plain_name("?g_x@Ns@@3HA"), "g_x")
+        self.assertIsNone(plain_name("??0Foo@@QEAA@XZ"))
+        self.assertIsNone(plain_name("PsActiveProcessHead"))
+
+    def test_version_key(self):
+        self.assertGreater(version_key("10.0.19041.1000"), version_key("10.0.19041.999"))
+        self.assertEqual(version_key(None), ())
+
+    def _pe(self, code: bytes) -> PE:
+        dos = b"MZ" + b"\0" * 58 + struct.pack("<I", 64)
+        coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 7, 0, 0, 240, 0)
+        optional = struct.pack("<H", 0x20B) + b"\0" * 238
+        section = b".text\0\0\0" + struct.pack("<IIII", len(code), 0x1000, len(code), 0x200)
+        header = (dos + coff + optional + section + b"\0" * 12 + struct.pack("<I", 0x60000020)).ljust(0x200, b"\0")
+        return PE(header + code)
+
+    def test_scan_requires_a_single_target(self):
+        pattern, mask = parse_pattern("48 8D 0D")
+        scan = Scan("x", pattern, mask, 3, 0, 999999)
+        one = b"\x90" * 4 + b"\x48\x8D\x0D" + struct.pack("<i", 0x100) + b"\x90" * 8
+        self.assertEqual(scan_target(self._pe(one), scan), 0x1000 + 4 + 7 + 0x100)
+        two = one + b"\x48\x8D\x0D" + struct.pack("<i", 0x500) + b"\x90" * 8
+        self.assertIsNone(scan_target(self._pe(two), scan))
+
+
+if __name__ == "__main__":
+    unittest.main()

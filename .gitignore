@@ -1,0 +1,7 @@
+cache/
+pulled/
+__pycache__/
+*.db-wal
+*.db-shm
+iso/
+export/

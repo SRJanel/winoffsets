@@ -1,0 +1,288 @@
+"""Offsets of Windows binaries for every cumulative update.
+
+  winoffsets                    open the browser
+  winoffsets 19045.5965         offsets of that build (or a KB number)
+  winoffsets 19045.5965 -n token    only the names containing "token"
+  winoffsets update             fetch new updates and resolve them
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import browse, edr, publish, resolve, sync
+from .config import Config, load
+from .db import DB
+
+
+def _pick(updates: list[browse.Update], query: str) -> browse.Update | None:
+    """The single update matching *query*, or None after listing the candidates."""
+    words = query.split()
+    if "latest" in (w.lower() for w in words):  # "20348 latest": the newest match
+        rest = " ".join(w for w in words if w.lower() != "latest")
+        newest = browse.latest(browse.search(updates, rest))
+        if len({u.edition for u in newest}) == 1:
+            return newest[0]
+        matches = sorted(newest, key=lambda u: u.released, reverse=True)
+    else:
+        matches = browse.search(updates, query)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        print(f"No update matches '{query}'.", file=sys.stderr)
+    else:
+        print(f"'{query}' matches {len(matches)} updates. Add the number after the dot, "
+              "a KB number, or the word latest:", file=sys.stderr)
+        _table(matches[:15], sys.stderr)
+    return None
+
+
+def _table(updates: list[browse.Update], out=sys.stdout) -> None:
+    for u in updates:
+        print(f"{u.build:<18} {u.released:<11} {u.kb:<10} {u.edition}", file=out)
+
+
+def cmd_publish(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    import subprocess
+
+    commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=cfg.root
+    ).stdout.strip() or "unknown"
+    out = publish.publish(cfg, db, Path(args.out), commit)
+    print(f"Wrote offsets.csv, offsets.json and MANIFEST.txt to {out}/")
+    return 0
+
+
+def cmd_scans(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    return 0 if resolve.check_scans(cfg, db) else 1
+
+
+def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    print("Syncing update index...")
+    if args.terms or args.latest:
+        query = " ".join(args.terms)
+
+        def pick(updates: list[browse.Update]) -> list[browse.Update]:
+            found = browse.search(updates, query) if query else updates
+            return browse.latest(found) if args.latest else found
+
+        chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers)
+        if not chosen:
+            print(f"No update matches '{query}'.", file=sys.stderr)
+            return 1
+        _table(sorted(chosen, key=lambda u: (u.line, u.ubr or 0)))
+        print(f"{len(chosen)} update(s) up to date, {sum(tally.values())} binaries resolved now.")
+        return 0
+    sync.everything(cfg, db, retry=args.retry, workers=args.workers,
+                    resolve_offsets=not args.index_only)
+    return cmd_status(cfg, db, args)
+
+
+def cmd_status(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    print(browse.stats(cfg, db))
+    states = db.counts(list(cfg.modules))
+    print("binaries: " + ", ".join(
+        f"{v} {k[9:].replace('_', ' ')}" for k, v in states.items() if k.startswith("binaries_")))
+    for module in cfg.modules.values():
+        wanted = [s.name for s in module.symbols] + list(module.fields)
+        wanted += [s.name for s in module.scans if s.name not in wanted]
+        total = db.conn.execute(
+            "SELECT COUNT(*) FROM binaries WHERE module = ? AND state = 'ok'", (module.name,)
+        ).fetchone()[0]
+        found = dict(db.conn.execute(
+            "SELECT o.name, COUNT(*) FROM offsets o JOIN binaries b ON b.sha256 = o.sha256 "
+            "WHERE b.module = ? GROUP BY o.name", (module.name,)
+        ).fetchall())
+        gaps = [f"{n} {found.get(n, 0)}/{total}" for n in wanted if found.get(n, 0) < total]
+        print(f"{module.name}: {total} binaries resolved, {len(wanted) - len(gaps)}/"
+              f"{len(wanted)} offsets found in all of them")
+        if args.verbose:
+            if gaps:
+                print("   incomplete: " + ", ".join(gaps))
+            for detail, n in db.conn.execute(
+                "SELECT detail, COUNT(*) FROM binaries WHERE module = ? AND detail IS NOT NULL "
+                "GROUP BY detail ORDER BY 2 DESC LIMIT 5", (module.name,)
+            ):
+                print(f"   {n} x {detail}")
+    return 0
+
+
+def cmd_search(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    _table(browse.search(browse.list_updates(cfg, db), " ".join(args.terms)))
+    return 0
+
+
+def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    update = _pick(browse.list_updates(cfg, db), " ".join(args.query))
+    if update is None:
+        return 1
+    views = browse.details(cfg, db, update)
+    if not args.offline and sync.incomplete(cfg, db, update):
+        # Fetch what is missing for this one update, then show it.
+        print("Resolving what is missing for this update...", file=sys.stderr)
+        log = lambda line: print(line, file=sys.stderr)  # noqa: E731
+        try:
+            sync.some(cfg, db, lambda ups: [u for u in ups if u.id == update.id],
+                      refresh_index=False, log=log)
+        except Exception as exc:  # offline: show what the database has
+            print(f"Could not resolve ({exc}); showing what is stored.", file=sys.stderr)
+        views = browse.details(cfg, db, update)
+    modules = [m.lower() for m in args.module]
+    names = [n.lower() for n in args.name]
+    views = [v for v in views if not modules or any(m in v.module for m in modules)]
+    for v in views:
+        v.offsets[:] = [o for o in v.offsets
+                        if not names or any(n in o["name"].lower() for n in names)]
+    if args.json:
+        data = browse.update_as_dict(cfg, db, update)
+        if modules or names:
+            keep = {v.module: {o["name"] for o in v.offsets} for v in views}
+            data["modules"] = {
+                m: {**d, "offsets": {k: o for k, o in d["offsets"].items() if k in keep[m]}}
+                for m, d in data["modules"].items() if m in keep
+            }
+        print(json.dumps(data, indent=1))
+        return 0
+    print(f"{' / '.join(browse.builds(cfg, update))}  {update.kb}  {update.released}  "
+          f"{update.edition}")
+    for view in views:
+        if names and not view.offsets:
+            continue
+        note = f"  [not re-shipped; from {view.carried_from}]" if view.carried_from else ""
+        state = "" if view.state == "ok" else f"  [{view.state}: {view.detail}]"
+        if view.state == "new":
+            state = f"  [not resolved yet: run 'update {update.build.split()[0]}']"
+        elif view.stale:
+            state = ("  [offsets.toml changed since these were resolved: "
+                     f"run 'update {update.build.split()[0]}']")
+        elif view.state == "ok" and view.verified == 0:
+            state = "  [resolved from a look-alike copy]"
+        print(f"\n{view.module}  {view.version or '?'}{note}{state}")
+        for o in view.offsets:
+            bits = f"  bits {o['bits']}" if o["bits"] else ""
+            source = "pattern" if o["source"] == "scan" else o["source"]
+            print(f"  {o['name']:<44} 0x{o['value']:<10X} {source}{bits}")
+    return 0
+
+
+def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    update = _pick(browse.list_updates(cfg, db), " ".join(args.query))
+    if update is None:
+        return 1
+    modules = [m.lower() for m in args.module] or None
+    for path in browse.pull(cfg, db, update, Path(args.out), modules, args.pdb):
+        print(path)
+    return 0
+
+
+def cmd_export(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    updates = browse.search(browse.list_updates(cfg, db), " ".join(args.terms))
+    if args.format == "edrsandblast":
+        counts, clashes = edr.write(cfg, db, updates, Path(args.out or "edrsandblast"))
+        for name, rows in counts.items():
+            print(f"{name}: {rows} file versions")
+        for clash in clashes:
+            print(f"warning: {clash} has two sets of values, first one kept", file=sys.stderr)
+        return 0
+    text = browse.export(cfg, db, updates, args.format)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"Wrote {len(updates)} updates to {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_tui(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    from .tui import run
+
+    run(cfg, db)
+    return 0
+
+
+def _config_path(given: str | None) -> Path:
+    """offsets.toml: the one given, else in the current folder, else next to the code."""
+    if given:
+        return Path(given)
+    here = Path("offsets.toml")
+    return here if here.is_file() else Path(__file__).resolve().parent.parent / "offsets.toml"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="winoffsets", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-c", "--config", help="path to offsets.toml")
+    sub = parser.add_subparsers(dest="command", title="commands", metavar="")
+
+    p = sub.add_parser("update", help="sync new updates and resolve missing offsets")
+    p.add_argument("terms", nargs="*",
+                   help="only these updates, e.g. 26100.4351 or KB5060533 (default: all)")
+    p.add_argument("--latest", action="store_true",
+                   help="only the newest update of each Windows version")
+    p.add_argument("--index-only", action="store_true", help="do not resolve offsets")
+    p.add_argument("--retry", action="store_true", help="retry binaries that failed before")
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("status", help="coverage summary")
+    p.add_argument("-v", "--verbose", action="store_true", help="list incomplete offsets")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("search", help="list updates matching KB, build.UBR, edition, date")
+    p.add_argument("terms", nargs="*")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("show", help="offsets for one update")
+    p.add_argument("query", nargs="+", help="build.UBR or KB number")
+    p.add_argument("-m", "--module", action="append", default=[],
+                   help="only this module (part of the name is enough)")
+    p.add_argument("-n", "--name", action="append", default=[],
+                   help="only offsets whose name contains this text")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--offline", action="store_true",
+                   help="do not download anything, show what is stored")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("pull", help="download the binaries of one update")
+    p.add_argument("query", nargs="+")
+    p.add_argument("-m", "--module", action="append", default=[], help="limit to a module")
+    p.add_argument("--pdb", action="store_true", help="also download the PDBs")
+    p.add_argument("-o", "--out", default="pulled")
+    p.set_defaults(func=cmd_pull)
+
+    p = sub.add_parser("export", help="export offsets as CSV or JSON")
+    p.add_argument("terms", nargs="*", help="optional search terms to limit the export")
+    p.add_argument("-f", "--format", choices=("csv", "json", "edrsandblast"), default="csv",
+                   help="edrsandblast: the four offset files EDRSandblast reads")
+    p.add_argument("-o", "--out", help="output file (a folder for edrsandblast)")
+    p.set_defaults(func=cmd_export)
+
+    # Maintenance commands: kept out of the command list.
+    p = sub.add_parser("publish")
+    p.add_argument("-o", "--out", default="export", help="output folder (default: export)")
+    p.set_defaults(func=cmd_publish)
+
+    p = sub.add_parser("scans")
+    p.set_defaults(func=cmd_scans)
+
+    sub.add_parser("tui").set_defaults(func=cmd_tui)
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # "winoffsets 19045.5965" means "winoffsets show 19045.5965".
+    at = 0
+    while at < len(argv) and argv[at].startswith("-"):
+        at += 2 if argv[at] in ("-c", "--config") else 1
+    if at < len(argv) and argv[at] not in sub.choices:
+        argv.insert(at, "show")
+    args = parser.parse_args(argv)
+    cfg = load(_config_path(args.config))
+    db = DB(cfg.db_path)
+    try:
+        return (args.func if args.command else cmd_tui)(cfg, db, args)
+    finally:
+        db.close()

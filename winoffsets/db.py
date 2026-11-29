@@ -1,0 +1,269 @@
+"""SQLite storage: updates, the binaries they ship, and resolved offsets."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS updates (
+    id       INTEGER PRIMARY KEY,
+    line     INTEGER NOT NULL,          -- build number carried by the binaries
+    ubr      INTEGER,                   -- NULL for BASE (release media)
+    kb       TEXT NOT NULL,             -- 'BASE' for release media
+    label    TEXT NOT NULL,             -- Winbindex version label
+    released TEXT,
+    UNIQUE (line, kb, label)
+);
+CREATE TABLE IF NOT EXISTS binaries (
+    sha256      TEXT PRIMARY KEY,
+    module      TEXT NOT NULL,
+    version     TEXT,
+    timestamp   INTEGER,
+    image_size  INTEGER,
+    file_size   INTEGER,
+    pdb_name    TEXT,
+    pdb_guid    TEXT,
+    pdb_age     INTEGER,
+    verified    INTEGER,                      -- 1: downloaded PE is byte-identical to the index
+    state       TEXT NOT NULL DEFAULT 'new',  -- new | ok | unavailable | no_pdb | error
+    detail      TEXT,
+    digest      TEXT                          -- offsets.toml module digest used to resolve
+);
+CREATE TABLE IF NOT EXISTS update_files (
+    update_id INTEGER NOT NULL REFERENCES updates(id),
+    module    TEXT NOT NULL,
+    sha256    TEXT NOT NULL REFERENCES binaries(sha256),
+    PRIMARY KEY (update_id, module)
+);
+CREATE TABLE IF NOT EXISTS offsets (
+    sha256 TEXT NOT NULL REFERENCES binaries(sha256),
+    name   TEXT NOT NULL,
+    kind   TEXT NOT NULL,     -- symbol | field
+    value  INTEGER NOT NULL,
+    bits   TEXT,              -- 'position:length' for bitfields
+    source TEXT NOT NULL,     -- pdb | scan
+    PRIMARY KEY (sha256, name)
+);
+CREATE TABLE IF NOT EXISTS package_scans (   -- update packages already searched for a module
+    update_id INTEGER NOT NULL REFERENCES updates(id),
+    module    TEXT NOT NULL,
+    PRIMARY KEY (update_id, module)
+);
+CREATE INDEX IF NOT EXISTS idx_updates_line ON updates(line, ubr);
+CREATE INDEX IF NOT EXISTS idx_files_module ON update_files(module);
+"""
+
+
+def version_key(version: str | None) -> tuple[int, ...]:
+    """'10.0.19041.3086' -> (10, 0, 19041, 3086); unknown versions sort first."""
+    try:
+        return tuple(int(p) for p in (version or "").split("."))
+    except ValueError:
+        return ()
+
+
+class DB:
+    def __init__(self, path: Path) -> None:
+        self.conn = sqlite3.connect(str(path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")  # browse while an update runs
+        self.conn.executescript(SCHEMA)
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(update_files)")}
+        if "exact" not in columns:
+            # 1/0: the resolved copy is / is not byte-identical to this update's
+            # file, proven by the hash in the update package.  NULL: not known.
+            self.conn.execute("ALTER TABLE update_files ADD COLUMN exact INTEGER")
+        if "shipped_version" not in columns:
+            # Version the update package names for the file, when read from a package.
+            self.conn.execute("ALTER TABLE update_files ADD COLUMN shipped_version TEXT")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ── index sync ────────────────────────────────────────────────────
+
+    def upsert_update(
+        self, line: int, ubr: int | None, kb: str, label: str, released: str | None
+    ) -> int:
+        self.conn.execute(
+            "INSERT INTO updates (line, ubr, kb, label, released) VALUES (?,?,?,?,?) "
+            "ON CONFLICT (line, kb, label) DO UPDATE SET "
+            "ubr = excluded.ubr, released = COALESCE(excluded.released, released)",
+            (line, ubr, kb, label, released),
+        )
+        return self.conn.execute(
+            "SELECT id FROM updates WHERE line = ? AND kb = ? AND label = ?",
+            (line, kb, label),
+        ).fetchone()[0]
+
+    def upsert_binary(
+        self,
+        sha256: str,
+        module: str,
+        version: str | None,
+        timestamp: int | None,
+        image_size: int | None,
+        file_size: int | None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO binaries (sha256, module, version, timestamp, image_size, file_size) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT (sha256) DO UPDATE SET "
+            "version = COALESCE(excluded.version, version), "
+            "timestamp = COALESCE(excluded.timestamp, timestamp), "
+            "image_size = COALESCE(excluded.image_size, image_size), "
+            "file_size = COALESCE(excluded.file_size, file_size)",
+            (sha256, module, version, timestamp, image_size, file_size),
+        )
+
+    def link(
+        self, update_id: int, module: str, sha256: str,
+        exact: bool | None = None, shipped_version: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO update_files "
+            "(update_id, module, sha256, exact, shipped_version) VALUES (?,?,?,?,?)",
+            (update_id, module, sha256, None if exact is None else int(exact), shipped_version),
+        )
+
+    # ── resolution ────────────────────────────────────────────────────
+
+    def pending(self, digests: dict[str, str], retry: bool = False) -> list[sqlite3.Row]:
+        """Binaries not yet resolved with the current offsets.toml.
+
+        Transient errors are always retried; with *retry*, binaries the symbol
+        server did not have are attempted again too.
+        """
+        if retry:
+            where = "(digest IS NULL OR digest != ? OR state != 'ok')"
+        else:
+            where = (
+                "state != 'unavailable' "
+                "AND (digest IS NULL OR digest != ? OR state = 'error')"
+            )
+        rows = []
+        for module, digest in digests.items():
+            rows += self.conn.execute(
+                f"SELECT * FROM binaries WHERE module = ? AND {where} "
+                "ORDER BY timestamp IS NULL, version DESC",
+                (module, digest),
+            ).fetchall()
+        return rows
+
+    def save_result(
+        self,
+        sha256: str,
+        state: str,
+        detail: str | None,
+        digest: str,
+        pdb: tuple[str, str, int] | None,
+        offsets: list[tuple[str, str, int, str | None, str]],
+        verified: bool | None = None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE binaries SET state = ?, detail = ?, digest = ? WHERE sha256 = ?",
+                (state, detail, digest, sha256),
+            )
+            if verified is not None:
+                self.conn.execute(
+                    "UPDATE binaries SET verified = ? WHERE sha256 = ? AND verified IS NULL",
+                    (int(verified), sha256)
+                )
+            if pdb:
+                self.conn.execute(
+                    "UPDATE binaries SET pdb_name = ?, pdb_guid = ?, pdb_age = ? WHERE sha256 = ?",
+                    (*pdb, sha256),
+                )
+            if state == "ok":
+                self.conn.execute("DELETE FROM offsets WHERE sha256 = ?", (sha256,))
+                self.conn.executemany(
+                    "INSERT INTO offsets (sha256, name, kind, value, bits, source) "
+                    "VALUES (?,?,?,?,?,?)",
+                    [(sha256, *o) for o in offsets],
+                )
+
+    # ── queries ───────────────────────────────────────────────────────
+
+    def updates(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM updates ORDER BY line DESC, ubr IS NULL, ubr DESC, kb DESC"
+        ).fetchall()
+
+    def binary(self, sha256: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM binaries WHERE sha256 = ?", (sha256,)
+        ).fetchone()
+
+    def offsets(self, sha256: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM offsets WHERE sha256 = ? ORDER BY kind DESC, name", (sha256,)
+        ).fetchall()
+
+    def files_for(
+        self, update: sqlite3.Row, modules: list[str]
+    ) -> dict[str, tuple[sqlite3.Row, str | None]]:
+        """Binary in effect for each module at *update*.
+
+        Returns ``{module: (binary_row, carried_from)}``.  ``carried_from`` is
+        ``None`` when the update itself lists the file; otherwise the file was
+        not re-shipped and comes from the named earlier update or release media.
+        """
+        listed = {
+            r["module"]: r
+            for r in self.conn.execute(
+                "SELECT b.*, f.exact, f.shipped_version FROM update_files f JOIN binaries b ON b.sha256 = f.sha256 "
+                "WHERE f.update_id = ?",
+                (update["id"],),
+            )
+        }
+        result: dict[str, tuple[sqlite3.Row, str | None]] = {}
+        for module in modules:
+            if module in listed:
+                result[module] = (listed[module], None)
+            elif update["ubr"] is not None:
+                carried = self._carried(update, module)
+                if carried:
+                    result[module] = carried
+        return result
+
+    def _carried(
+        self, update: sqlite3.Row, module: str
+    ) -> tuple[sqlite3.Row, str] | None:
+        select = (
+            "SELECT b.*, f.exact, f.shipped_version, u.kb AS src_kb, u.ubr AS src_ubr, u.label AS src_label "
+            "FROM update_files f JOIN updates u ON u.id = f.update_id "
+            "JOIN binaries b ON b.sha256 = f.sha256 WHERE u.line = ? AND f.module = ? "
+        )
+        earlier = self.conn.execute(
+            select + "AND u.ubr < ? ORDER BY u.ubr DESC LIMIT 1",
+            (update["line"], module, update["ubr"]),
+        ).fetchone()
+        base = self.conn.execute(
+            select + "AND u.ubr IS NULL ORDER BY u.label = ? DESC LIMIT 1",
+            (update["line"], module, update["label"]),
+        ).fetchone()
+        candidates = [r for r in (earlier, base) if r is not None]
+        if not candidates:
+            return None
+        best = max(candidates, key=lambda r: version_key(r["version"]))
+        if best["src_ubr"] is None:
+            return best, f"release media ({best['src_label']})"
+        return best, f"{best['src_kb']} (.{best['src_ubr']})"
+
+    def counts(self, modules: list[str] | None = None) -> dict[str, int]:
+        """Row counts; binaries are limited to *modules* when given."""
+        c = self.conn
+        result = {
+            "updates": c.execute("SELECT COUNT(*) FROM updates").fetchone()[0],
+            "binaries": c.execute("SELECT COUNT(*) FROM binaries").fetchone()[0],
+            "offsets": c.execute("SELECT COUNT(*) FROM offsets").fetchone()[0],
+        }
+        where, args = "", []
+        if modules is not None:
+            where, args = f"WHERE module IN ({','.join('?' * len(modules))})", modules
+        for state, n in c.execute(
+            f"SELECT state, COUNT(*) FROM binaries {where} GROUP BY state", args
+        ):
+            result[f"binaries_{state}"] = n
+        return result
