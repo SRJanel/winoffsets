@@ -9,7 +9,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from winoffsets import browse, cli, edr, index, media, msu, sync
+from winoffsets import browse, cli, edr, index, media, msu, sync, tui
 from winoffsets.config import Edition, Scan, load, parse_pattern, parse_symbol
 from winoffsets.db import DB, version_key
 from winoffsets.pdb import plain_name
@@ -237,10 +237,40 @@ class CommandLineTests(Fixture):
         self.assertIn("_S.Member", out)
         self.assertNotIn("Plain", out)
 
+    def test_a_missing_config_file_is_reported_without_a_traceback(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            cli.main(["-c", str(Path(self.tmp.name) / "nowhere.toml"), "19045.900"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("not found", err.getvalue())
+
     def test_ambiguous_query_lists_the_candidates(self):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)
         self.assertIn("KB1", err)
+
+
+class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
+    async def layout(self, width):
+        self.db.save_result("c" * 64, "ok", None, self.cfg.modules["demo.dll"].digest, None,
+                            [("Plain", "symbol", 3, None, "pdb")])
+        app = tui.Tui(self.cfg, self.db)
+        async with app.run_test(size=(width, 30)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#offsets")
+            return (app.query_one("#panes").has_class("stacked"),
+                    [str(c.label) for c in table.columns.values()], table.row_count)
+
+    async def test_lists_are_stacked_on_a_narrow_terminal(self):
+        stacked, columns, rows = await self.layout(100)
+        self.assertTrue(stacked)
+        self.assertEqual(columns, ["Offset", "Value", "Source"])
+        self.assertEqual(rows, 2)  # the module line and its one offset
+
+    async def test_lists_are_side_by_side_on_a_wide_terminal(self):
+        stacked, _, rows = await self.layout(200)
+        self.assertFalse(stacked)
+        self.assertEqual(rows, 2)
 
 
 class PackageTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 """Offsets of Windows binaries for every cumulative update.
 
-  winoffsets                    open the browser
+  winoffsets                    open the TUI
   winoffsets 19045.5965         offsets of that build (or a KB number)
   winoffsets 19045.5965 -n token    only the names containing "token"
   winoffsets update             fetch new updates and resolve them
@@ -294,7 +294,11 @@ def main(argv: list[str] | None = None) -> int:
     if at < len(argv) and argv[at] not in sub.choices:
         argv.insert(at, "show")
     args = parser.parse_args(argv)
-    cfg = load(_config_path(args.config))
+    path = _config_path(args.config)
+    if not path.is_file():
+        parser.exit(2, f"winoffsets: {path} not found. Run it from the winoffsets folder, "
+                       "or give the file with -c.\n")
+    cfg = load(path)
     db = DB(cfg.db_path)
     try:
         return (args.func if args.command else cmd_tui)(cfg, db, args)

@@ -1,8 +1,9 @@
-"""Terminal browser: search updates on the left, offsets of the selected one on the right."""
+"""The TUI: a searchable list of updates and the offsets of the selected one."""
 
 from __future__ import annotations
 
 import json
+import textwrap
 from pathlib import Path
 
 from rich.text import Text
@@ -17,13 +18,16 @@ from .config import Config
 from .db import DB
 
 
-class Browser(App):
+class Tui(App):
     TITLE = "winoffsets"
     CSS = """
     #stats { height: auto; padding: 0 1; color: $text-muted; }
     #panes { height: 1fr; }
     #updates { width: 78; }
     #offsets { width: 1fr; border-left: solid $panel; }
+    #panes.stacked { layout: vertical; }
+    #panes.stacked #updates { width: 1fr; height: 2fr; }
+    #panes.stacked #offsets { width: 1fr; height: 3fr; border-left: none; border-top: solid $panel; }
     #status { height: 1; padding: 0 1; color: $text-muted; }
     """
     BINDINGS = [
@@ -57,9 +61,12 @@ class Browser(App):
 
     def on_mount(self) -> None:
         self.query_one("#updates", DataTable).add_columns("Build", "Released", "KB", "Windows")
-        self.query_one("#offsets", DataTable).add_columns("Offset", "Value", "Source")
         self.reload()
         self.query_one("#updates").focus()
+
+    def on_resize(self, event) -> None:
+        # Side by side needs about 170 columns; below that the two lists are stacked.
+        self.query_one("#panes").set_class(event.size.width < 170, "stacked")
 
     def reload(self) -> None:
         self.all_updates = browse.list_updates(self.cfg, self.db)
@@ -95,9 +102,13 @@ class Browser(App):
             return
         self.current = self.shown.get(str(event.row_key.value))
         table = self.query_one("#offsets", DataTable)
-        table.clear()
+        table.clear(columns=True)  # columns too: their width follows what is shown
+        table.add_columns("Offset", "Value", "Source")
         if self.current is None:
             return
+        same = browse.builds(self.cfg, self.current)
+        self.status(f"{len(self.shown)} of {len(self.all_updates)} updates" + (
+            f"  |  same update and files: {', '.join(same)}" if len(same) > 1 else ""))
         for view in browse.details(self.cfg, self.db, self.current):
             note = f"not in this update; file from {view.carried_from}" if view.carried_from else ""
             if view.state != "ok":
@@ -107,7 +118,9 @@ class Browser(App):
                 note = "offsets.toml changed since; values may be incomplete (press r)"
             elif view.verified == 0:
                 note = "; ".join(filter(None, [note, "read from a twin file (other version number)"]))
-            table.add_row(Text(view.module, style="bold"), view.version or "", note)
+            table.add_row(Text.assemble((view.module, "bold"), "  ", view.version or ""), "", "")
+            for line in textwrap.wrap(note, 56):  # long notes must not widen the column
+                table.add_row(Text(f"  {line}", style="italic dim"), "", "")
             for o in view.offsets:
                 source = "pattern" if o["source"] == "scan" else o["source"]
                 if o["bits"]:
@@ -196,4 +209,4 @@ class Browser(App):
 
 
 def run(cfg: Config, db: DB) -> None:
-    Browser(cfg, db).run()
+    Tui(cfg, db).run()

@@ -5,3 +5,12 @@ __pycache__/
 *.db-shm
 iso/
 export/
+# things the tool or a user writes next to the code
+/*.csv
+/*.json
+/edrsandblast/
+/Offsets/
+*.egg-info/
+build/
+venv/
+.venv/

@@ -1,20 +1,24 @@
 # winoffsets
 
-Symbol addresses (RVAs) and structure member offsets of Windows x64 binaries,
-for each cumulative update of Windows 10, Windows 11 and Windows Server 2016
-to 2025. The values come from Microsoft's public PDBs.
+A database of Windows offsets per build, and the tool that builds it. An offset is the address (RVA) of a
+symbol such as `lsasrv!LogonSessionList`, or the position of a structure member such as `_EPROCESS.Token`.
+The database holds 210 of them from 18 modules, for 1,379 x64 builds: each cumulative update of Windows 10,
+Windows 11 and Windows Server 2016 to 2025. They are read from Microsoft's PDBs. The list is not fixed: name
+another module or symbol in `offsets.toml` and the tool resolves it.
 
-It does not know every symbol of every binary. It tracks the list written in
-`offsets.toml`: as shipped, 210 names in 18 binaries (ntoskrnl, ci, fltmgr,
-ntdll, lsasrv, wdigest and others, see below). Those are already resolved for
-1,379 builds, July 2016 to November 2026, and stored in `winoffsets.db`, so
-looking one up is immediate and needs no network. For a symbol or a binary
-that is not on the list, you add a line to `offsets.toml` and the tool
-downloads the PDBs it needs.
+The kernel is already well served: [ntoffsets](https://github.com/kernullist/ntoffsets) has every symbol and
+structure of `ntoskrnl.exe` per build, [KernelArchive](https://kernelarchive.com) the kernel and drivers of
+25 builds, [EDRSandblast](https://github.com/wavestone-cdt/EDRSandblast) ships offsets for four files up to
+late 2023. Where winoffsets overlaps with them the values are identical (113,141 compared). It exists for
+what they leave out:
+
+- user-mode modules (lsasrv, wdigest, kerberos, ntdll, combase, termsrv...), which I did not find published per update anywhere
+- Windows Server 2022 and Server 23H2, missing from Winbindex and from the projects built on it
+- lookup by OS build or KB: it knows which file each update ships, and that file is often older than the build
+- builds whose PDB is not out yet, through byte patterns verified against all the builds that have one
 
 ```
-$ pip install -r requirements.txt
-$ python -m winoffsets 19045.5965 -n _EPROCESS.Token -n l_LogSessList
+$ winoffsets 19045.5965 -n _EPROCESS.Token -n l_LogSessList
 19045.5965  KB5060533  2025-06-10  Windows 10 2004 - 22H2
 Same update and files: 19041.5965, 19042.5965, 19043.5965, 19044.5965 (file versions say 19041)
 
@@ -23,14 +27,49 @@ ntoskrnl.exe  10.0.19041.5965
 
 wdigest.dll  10.0.19041.5915  [read from a twin file with another version number]
   l_LogSessList                                0x45488      pdb
+$ winoffsets KB5136487 -m lsasrv --json    # by KB, one module, as JSON
+$ winoffsets                               # the TUI: search and browse (below)
+$ winoffsets update                        # fetch the updates released since
 ```
 
-If you only need the data, the releases page has the whole database as CSV,
-JSON, and as offset files in the format EDRSandblast reads.
+![The winoffsets TUI: updates of Server 2022 on top, offsets of the selected one below](docs/tui.svg)
 
-## What is tracked
+[Install](#install) |
+[What is tracked right now](#what-is-tracked-right-now) |
+[Usage](#usage) |
+[Only the data](#only-the-data) |
+[Tracking more](#tracking-more-modules-and-offsets) |
+[Staying current](#staying-current) |
+[How it works](#how-it-works) |
+[How the values were checked](#how-the-values-were-checked) |
+[Limits](#limits)
 
-| Binary | Tracked | For instance |
+## Install
+
+```
+git clone https://github.com/SRJanel/winoffsets.git
+cd winoffsets
+pip install -r requirements.txt
+python -m winoffsets 19045.5965
+```
+
+Python 3.11 or later. That is enough to look things up: the database comes
+with the repo and no network is used.
+
+`pip install -e .` also gives you the `winoffsets` command used in this
+README, from any folder. Keep the `-e`: the tool looks for its database next
+to the code.
+
+Fetching new data for Windows Server needs two programs on top: `7z`, and
+`ms-delta` (`cargo install ms-delta`) for Server 23H2 and Server 2025.
+
+## What is tracked right now
+
+This is the content of `offsets.toml` as of November 2026. It is a starting
+list, not a limit: edit `offsets.toml` to track more modules and offsets
+([how](#tracking-more-modules-and-offsets)).
+
+| Module | Tracked | For instance |
 |---|---|---|
 | `ntoskrnl.exe` | 47 symbols, 52 structure members | `PspCreateProcessNotifyRoutine`, `SeCiCallbacks`, `PsLoadedModuleList`, `_EPROCESS.Token`, `_KTHREAD.PreviousMode` |
 | `ci.dll` | 6 symbols | `g_CiOptions`, `CiValidateImageHeader` |
@@ -45,73 +84,99 @@ JSON, and as offset files in the format EDRSandblast reads.
 | `cryptdll.dll` | 3 symbols | `CDLocateCSystem` |
 | `netio.sys`, `rpcrt4.dll`, `wevtsvc.dll` | 1 symbol each | `gWfpGlobal`, `GlobalRpcServer`, `Channel::ActualProcessEvent` |
 
-The exact list is `offsets.toml`. Running a build without `-n` prints all of it.
-
-## Install
-
-```
-git clone https://github.com/SRJanel/winoffsets.git
-cd winoffsets
-pip install -r requirements.txt
-python -m winoffsets 19045.5965
-```
-
-Python 3.11 or later. `pip install .` adds a `winoffsets` command, which is
-what the examples below use; `python -m winoffsets` is the same thing.
-
-Two external programs are needed only when new data is fetched for Windows
-Server: `7z`, and `ms-delta` (`cargo install ms-delta`) for Server 23H2 and
-Server 2025. Lookups in the shipped database need neither.
+A build asked without `-n` prints all of it. `winoffsets status -v` gives the
+coverage per module.
 
 ## Usage
 
 ```
-winoffsets                      terminal browser, type to search
 winoffsets 19045.5965           everything tracked for that build
 winoffsets KB5060533            same, by KB number
 winoffsets 20348 latest         newest update of a Windows version
-winoffsets update               fetch the updates released since, resolve them
+winoffsets                      the TUI
 ```
 
-Filters: `-m` on the binary, `-n` on the name. Part of the word is enough and
-case does not matter. Both can be given several times. `--json` prints JSON.
+`-m` keeps a module and `-n` a name. Part of the word is enough, case does
+not matter, and both can be repeated. `--json` prints JSON.
 
 ```
 winoffsets 26100.4351 -m lsasrv -m wdigest
 winoffsets 26100.4351 -n callback --json
 ```
 
-Less common:
+What the output tells you besides the values:
+
+| You see | It means |
+|---|---|
+| `Same update and files: ...` | Those build numbers are one and the same update. Windows 10 2004 to 22H2 share their binaries, and so do 1903/1909, 11 22H2/23H2 and 11 24H2/25H2/26H2. |
+| A file version below the build | The update did not rebuild that file. 19045.5965 runs `wdigest.dll` 10.0.19041.5915. |
+| `[this update does not replace it; file from ...]` | The update does not contain the file. What is on disk is the one from the earlier update named, or from the installation media. |
+| `[read from a twin file with another version number]` | See [Twin files](#twin-files). |
+| `pdb` or `pattern` | Read from the PDB, or located by a byte pattern because the PDB is not published. |
+| `20348 (RTM)` | That Windows version as first released, before any update. |
+
+If the name or the module you ask for is not tracked, it says so and exits
+with status 1.
+
+The TUI: type to search (a build, a KB, `server 2022`, a date such as
+`2025-06`), arrows to move. `/` goes back to the search box, `r` resolves the
+selected update, `e` exports it as JSON, `p` and `P` download its binaries
+(`P` with the PDBs), `U` updates everything, `q` quits.
+
+The other commands:
 
 ```
 winoffsets search server 2022 2025-06              list the updates matching
 winoffsets export -f csv -o out.csv [search terms]
 winoffsets export -f edrsandblast -o Offsets/      NtoskrnlOffsets.csv, CiOffsets.csv, ...
 winoffsets pull KB5060533 -m ntoskrnl --pdb        download the binaries and their PDBs
-winoffsets status -v                               coverage, and the names that did not resolve
+winoffsets status -v                               coverage, and the names not found everywhere
 ```
 
-In the browser: `/` search, `r` resolve the selected update, `e` export it as
-JSON, `p` / `P` download its binaries (with PDBs), `U` update everything.
+## Only the data
 
-When the name you ask for is not tracked, the command says so and exits with
-status 1.
+The releases page has the whole database as files, for people who do not
+want the tool:
 
-## Adding your own offsets
+- `offsets.csv` (82 MB), one row per build, module and name
+- `offsets.json` (39 MB), the same with one object per update
+- `edrsandblast/`, four offset files in the format EDRSandblast reads
+- `MANIFEST.txt`, which describes every column and gives the checksums
 
-Everything is driven by `offsets.toml`. Edit it, then ask for a build: the
-tool sees that the build has nothing stored for what you added, downloads the
-binary and its PDB, and prints the result. On a client build that takes a few
-seconds. A Server build can take a minute or more the first time, when the
+```
+$ grep '^19045.5965,' offsets.csv | grep -E ',(_EPROCESS\.Token|l_LogSessList),' | cut -d, -f1,2,5,6,10,12
+19045.5965,KB5060533,ntoskrnl.exe,10.0.19041.5965,_EPROCESS.Token,0x4B8
+19045.5965,KB5060533,wdigest.dll,10.0.19041.5915,l_LogSessList,0x45488
+
+$ jq -r '.[] | select(.builds | index("19045.5965")) | .modules["wdigest.dll"].offsets.l_LogSessList.value' offsets.json
+0x45488
+```
+
+`NtoskrnlOffsets.csv`, `CiOffsets.csv`, `FltmgrOffsets.csv` and
+`WdigestOffsets.csv` have the headers and the row format of the files in the
+EDRSandblast repository; the rows we have in common are identical byte for
+byte. Ours go further: 1,298 kernel versions against 672, `ci.dll` 625
+against 359, `fltmgr.sys` 150 against 89, `wdigest.dll` 195 against 83.
+EDRSandblast takes them with `--nt-offsets`, `--ci-offsets`,
+`--fltmgr-offsets` and `--wdigest-offsets`.
+
+`winoffsets export` writes any of these files again from the database.
+
+## Tracking more modules and offsets
+
+Everything tracked is in `offsets.toml`. Edit it, then ask for a build. The
+tool notices that the build has nothing stored for what you added, downloads
+the file and its PDB, and prints the result. On a client build that takes a
+few seconds. On a Server build it can take minutes the first time, when the
 update package has to be downloaded to find out which file it ships.
 
-Only the build you ask for is resolved. `winoffsets update` does every build
-(one binary and one PDB each, so count an hour for a new binary), and
-`winoffsets update 26100` or `winoffsets update --latest` do a part.
+Only the build you ask for is resolved. `winoffsets update` does all of them,
+one file and one PDB per build, so count an hour for a new module.
+`winoffsets update 26100` and `winoffsets update --latest` do a part.
 
-### A symbol in a binary that is already tracked
+### A symbol in a module that is already tracked
 
-Add the name to the `symbols` list of that binary.
+Add the name to the `symbols` list of the module.
 
 ```toml
 [modules."lsasrv.dll"]
@@ -130,7 +195,7 @@ lsasrv.dll  10.0.26100.4343
   LsapCreateLsaLogonSession                    0x10D24      pdb
 ```
 
-### A binary that is not tracked yet
+### A module that is not tracked yet
 
 ```toml
 [modules."samsrv.dll"]
@@ -145,8 +210,8 @@ samsrv.dll  10.0.26100.4202
   SampDefinedDomainsCount                      0xDA5E8      pdb
 ```
 
-The file name is the one on disk in `System32` or `System32\drivers`. It has
-to be a binary Microsoft publishes symbols for.
+The name is the file name in `System32` or `System32\drivers`. It works for
+any file Microsoft publishes symbols for.
 
 ### Structure members
 
@@ -160,24 +225,22 @@ fields = [
 ```
 
 Written `Struct.Member`. A member of an anonymous union is found by its own
-name. For a bitfield the output gives the byte offset and the bits as
+name. For a bitfield you get the byte offset and the bits as
 `position:length`:
 
 ```
 _HANDLE_TABLE_ENTRY.ObjectPointerBits        0x0          pdb  bits 20:44
 ```
 
-This only works where the public PDB contains types. That is the case for
-`ntoskrnl.exe`, `ntdll.dll`, `combase.dll` and `fltmgr.sys`. The PDBs of most
-other user-mode DLLs have symbols only, and a `fields` entry there finds
-nothing.
+Members need a PDB that contains types. `ntoskrnl.exe`, `ntdll.dll`,
+`combase.dll` and `fltmgr.sys` have one. The public PDBs of most other
+user-mode DLLs only have symbols, and a `fields` entry there finds nothing.
 
 ### C++ names, overloads, renamed symbols
 
-C++ names are written the way a debugger shows them, `Class::Method`. If the
+C++ names are written as a debugger shows them, `Class::Method`. When the
 plain name matches several decorated symbols (overloads), `status -v` reports
-it, and you give the decorated one, with the name to store it under on the
-left:
+it. Give the decorated one then, with the name to store it under on the left:
 
 ```toml
 symbols = ["CDefPolicy::Query = ?Query@CDefPolicy@@UEAAJPEAH@Z"]
@@ -193,10 +256,9 @@ symbols = ["StoredName = NameInRecentBuilds | NameInOlderBuilds"]
 
 ### Builds whose PDB is not published yet
 
-Microsoft sometimes releases an update before its PDBs. A symbol can have one
-or more byte patterns as a fallback. A pattern is the bytes around an
-instruction that references the symbol, with `??` over the 4-byte
-displacement:
+Microsoft sometimes releases an update before its PDBs. A symbol can have
+byte patterns as a fallback. A pattern is the bytes around an instruction
+that references the symbol, with `??` over the 4-byte displacement:
 
 ```toml
 # mov [rax+8], rbx ; mov eax, 1 ; mov [l_LogSessList], rbx
@@ -208,15 +270,15 @@ min_build   = 17134       # optional: only for files of these builds
 max_build   = 26100
 ```
 
-A pattern is tried only when the PDB did not give the symbol. It is accepted
-only when all the places it matches in the binary point to the same address,
-otherwise nothing is stored. The value is then shown as `pattern` instead of
+A pattern is tried only when the PDB did not give the symbol, and accepted
+only when every place it matches in the file points to the same address.
+Otherwise nothing is stored. The value is then shown as `pattern` instead of
 `pdb`.
 
-`winoffsets scans` runs every pattern against the builds that do have a PDB
-and compares. Run it after writing one. For the patterns shipped (12 symbols
-in 9 binaries) no build gets a wrong address, and one `kerberos.dll` out of
-576 is matched by none.
+`winoffsets scans` runs every pattern on the builds that do have a PDB and
+compares. Run it after writing one. With the patterns shipped (12 symbols in
+9 modules) no build gets a wrong address, and one `kerberos.dll` out of 576
+is matched by none.
 
 ### A new Windows version
 
@@ -231,10 +293,10 @@ line     = 26100                # build number inside the files, if it differs
 released = "2025-09-30"         # with line: no update before that date is listed for 26200
 ```
 
-`line` is for versions that are the same binaries as an earlier one (25H2 is
-24H2 with another build number). Leave it out otherwise.
+`line` is for a version made of the same binaries as an earlier one (25H2 is
+24H2 under another build number). Leave it out otherwise.
 
-Server versions that Winbindex does not cover have three more keys:
+Server versions that Winbindex does not cover take three more keys:
 
 ```toml
 [[editions]]
@@ -246,10 +308,10 @@ history_url   = "https://..."               # update history page, when it is no
 media         = "https://.../SERVER_EVAL_x64FRE_en-us.iso"   # or a local path
 ```
 
-`media` is the installation ISO. Updates only contain the files that changed,
-so a file Microsoft never serviced exists nowhere but on the ISO. It is read
-once per binary. The Server 2022 one is 5.6 GB; a copy placed in `iso/` under
-the same file name is used instead of downloading.
+`media` is the installation ISO. An update only contains the files that
+changed, so a file Microsoft never serviced exists nowhere but on the ISO. It
+is read once per module. The Server 2022 ISO is 5.6 GB; a copy placed in
+`iso/` under the same file name is used instead of downloading it.
 
 ### Settings
 
@@ -260,67 +322,86 @@ cache_dir      = "cache"     # downloaded binaries and PDBs
 cache_limit_gb = 10          # oldest files are deleted above this
 ```
 
-Removing a binary from `offsets.toml` hides it. Its values stay in the
-database and come back if you add it again.
+Removing a module from `offsets.toml` hides it. Its values stay in the
+database and come back when you add it again.
 
-## Where the data comes from
+## Staying current
 
-For Windows 10 and 11, the list of files in each update is the
-[Winbindex](https://winbindex.m417z.com) index. Server 2022 and Server 23H2
-are not in Winbindex, nor are the server-only updates of Server 2016, 2019
-and 2025. For those the updates are listed from Microsoft's release history
-pages and every update package is downloaded once from the Update Catalog
-(0.1 to 2 GB each, deleted once read).
+```
+winoffsets update
+```
 
-Binaries and PDBs are downloaded from the Microsoft symbol server into
-`cache/`. An offset is read from the PDB that the binary itself references.
-If a name is not in that PDB it is left out; nothing is copied over from a
-neighbouring build.
+Run it after Patch Tuesday. It reads the new entries of the Winbindex index,
+downloads the files and PDBs it does not have yet, and stores the new values.
+For the Server versions that Winbindex does not cover it downloads each new
+update package (0.1 to 2 GB), reads it and deletes it, one at a time. That is
+the slow part.
 
-## Twin files
+`winoffsets update --latest` only does the newest update of each Windows
+version.
+
+## How it works
+
+1. Which file is in which update. For Windows 10 and 11 this comes from the
+   [Winbindex](https://winbindex.m417z.com) index. Server 2022 and Server
+   23H2 are not in it, nor are the server-only updates of Server 2016, 2019
+   and 2025: for those the updates are listed from Microsoft's release
+   history pages, and the content is read from the packages of the Update
+   Catalog and from the installation ISO.
+2. The file and its PDB are downloaded from the Microsoft symbol server into
+   `cache/`.
+3. The offsets are read from the PDB that the file itself references. A name
+   that is not in that PDB is left out. Nothing is copied over from a
+   neighbouring build.
+4. The result goes into `winoffsets.db` (SQLite), stored once per file and
+   linked to every update that ships the file.
+
+### Twin files
 
 About a third of the files (2,349 of 7,322) carry the note "read from a twin
-file", or `verified = 0` in the exports.
+file", which is `verified = 0` in the exports.
 
 Microsoft rebuilds many binaries for an update without any change in their
 code. The rebuilt file has the same timestamp and the same size as the
 previous one, and another version number in its resources. The symbol server
-stores a single file per timestamp and size. So for the file an update ships,
-the download can be one of its twins, and the offsets were read from the twin.
+stores a single file per timestamp and size. So for the file an update
+ships, what can be downloaded may be one of its twins, and the offsets were
+read from the twin.
 
 On Server 2022 the real files can be rebuilt from the update packages, and I
-compared them with the downloads: 726 files of 8 binaries, over 97 updates.
+compared them with the downloads: 726 files of 8 modules, over 97 updates.
 151 were the same file. 575 differed in the resource section only and
 reference the same PDB. None differed in code. `ci.dll` and `ntoskrnl.exe`
 (194 files) could not be rebuilt and were left out. The raw results are in
 `evidence/`. Outside Server 2022 I compared 18 files, with the same outcome.
-The EDRSandblast extraction script has a comment describing the same thing.
+The extraction script of EDRSandblast has a comment describing the same
+thing.
 
 So it holds wherever I looked, and I did not look everywhere.
 
 ## How the values were checked
 
-For the 18 binaries that are shipped:
+For the 18 modules that are shipped:
 
 | Compared with | What | Result |
 |---|---|---|
 | [ntoffsets](https://github.com/kernullist/ntoffsets) | 1,120 kernels, 95 names | 104,811 values equal, 0 different |
-| [EDRSandblast](https://github.com/wavestone-cdt/EDRSandblast) offset files | `ntoskrnl` 672 file versions, `ci` 266, `fltmgr` 60, `wdigest` 57 | all rows identical |
+| [EDRSandblast](https://github.com/wavestone-cdt/EDRSandblast) offset files | `ntoskrnl` 672 file versions, `ci` 266, `fltmgr` 60, `wdigest` 57 | all rows identical (8,240 values) |
 | [KernelArchive](https://kernelarchive.com) | kernel and `ci.dll` functions on 15 builds | 90 equal, 0 different |
-| `llvm-pdbutil` on the same PDBs | every file of the 17 other binaries, 100 kernels | 33,848 symbols equal, 0 different |
+| `llvm-pdbutil` on the same PDBs | every file of the 17 other modules, 100 kernels | 33,848 symbols equal, 0 different |
 | `pdbparse` on the same PDBs | every `lsasrv.dll` and `termsrv.dll` (some crash `llvm-pdbutil`) | 8,237 symbols equal, 0 different |
 
 Only the first three are somebody else's data, and they cover the kernel,
 `ci.dll`, `fltmgr.sys` and two `wdigest.dll` names. I found nothing published
-for the other user-mode DLLs. Those were checked with a second and a third
-PDB parser, which would catch a parsing bug but not a wrong PDB. Structure
-members outside the kernel were compared for `fltmgr.sys` only.
+for the other user-mode modules. Those were checked with a second and a
+third PDB parser, which would catch a parsing bug but not a wrong PDB.
+Structure members outside the kernel were compared for `fltmgr.sys` only.
 
-EDRSandblast has 148 file versions that are not in our files. 137 of them are
-the version number of the twin on the symbol server: EDRSandblast names a row
-after the file it downloaded, we name it after the file Winbindex says the
-update ships. The values are identical. I could not place the other 11; each
-has the same values as a file we have on the same build line.
+EDRSandblast has 148 file versions that are not in our files. 137 of them
+are the version number of the twin on the symbol server: EDRSandblast names
+a row after the file it downloaded, we name it after the file Winbindex says
+the update ships. The values are identical. I could not place the other 11;
+each has the same values as a file we have on the same build line.
 
 I also downloaded the update packages of four client builds (17763.1012,
 19041.5965, 26100.1150, 28000.1643). They contain the files the database
@@ -343,6 +424,10 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 
 - x64 only. Nothing before Windows 10. No hotpatch or Insider builds.
 - Updates before July 2016 are not listed, apart from the RTM of each version.
+- Not every name exists in every Windows version. `HalpLMStub` is found in
+  536 of the 1,300 kernels, `_EPROCESS.MitigationFlags` in 906. A name that
+  is not in the PDB of a build is absent for that build. `winoffsets status
+  -v` gives the count for each name.
 - 56 of 7,384 files are not on the symbol server, 14 of them kernels
   (20348.405 and 20348.2652 for instance), and 4 have no PDB. They are listed
   with the reason.
@@ -356,9 +441,6 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
   not know why.
 - Server 2016 14393.8524: `ntdll.dll` and `win32k.sys` are in the package in
   a form the tool fails to read.
-- `MmUnloadedDrivers`, `MmLastUnloadedDriver`, `_EPROCESS.ImageFilePointer`
-  and `_EPROCESS.WoW64Process` do not exist under those names in Windows 10
-  1507. `status -v` lists the gaps of that kind.
 - A build that exists under several numbers is listed from the release date
   of each Windows version, not until its end of support. 19042.5965 is in the
   list although 20H2 was no longer updated in 2025.
@@ -369,7 +451,13 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 python -m unittest discover tests
 ```
 
-## Credits
+## Credits and licence
 
-[Winbindex](https://winbindex.m417z.com) by m417z for the file index. MIT
-licence.
+The file index is [Winbindex](https://winbindex.m417z.com) by m417z, without
+which the client side of this would not exist. The values were compared with
+the data of [ntoffsets](https://github.com/kernullist/ntoffsets),
+[EDRSandblast](https://github.com/wavestone-cdt/EDRSandblast) and
+[KernelArchive](https://kernelarchive.com). Binaries and symbols belong to
+Microsoft and are not redistributed here, only the numbers read from them.
+
+MIT, see `LICENSE`.
