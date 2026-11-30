@@ -12,7 +12,7 @@ structure of `ntoskrnl.exe` per build, [KernelArchive](https://kernelarchive.com
 late 2023. Where winoffsets overlaps with them the values are identical (113,141 compared). It exists for
 what they leave out:
 
-- user-mode modules (lsasrv, wdigest, kerberos, ntdll, combase, termsrv...), which I did not find published per update anywhere
+- user-mode modules: lsasrv, kerberos, msv1_0, ntdll, combase, termsrv...
 - Windows Server 2022 and Server 23H2, missing from Winbindex and from the projects built on it
 - lookup by OS build or KB: it knows which file each update ships, and that file is often older than the build
 - builds whose PDB is not out yet, through byte patterns verified against all the builds that have one
@@ -65,9 +65,8 @@ Fetching new data for Windows Server needs two programs on top: `7z`, and
 
 ## What is tracked right now
 
-This is the content of `offsets.toml` as of November 2026. It is a starting
-list, not a limit: edit `offsets.toml` to track more modules and offsets
-([how](#tracking-more-modules-and-offsets)).
+This is the content of `offsets.toml` as of November 2026. Edit that file to
+track more modules and offsets ([how](#tracking-more-modules-and-offsets)).
 
 | Module | Tracked | For instance |
 |---|---|---|
@@ -334,8 +333,8 @@ winoffsets update
 Run it after Patch Tuesday. It reads the new entries of the Winbindex index,
 downloads the files and PDBs it does not have yet, and stores the new values.
 For the Server versions that Winbindex does not cover it downloads each new
-update package (0.1 to 2 GB), reads it and deletes it, one at a time. That is
-the slow part.
+update package (0.1 to 2 GB), reads it and deletes it, one at a time, which
+is the slow part.
 
 `winoffsets update --latest` only does the newest update of each Windows
 version.
@@ -368,16 +367,18 @@ stores a single file per timestamp and size. So for the file an update
 ships, what can be downloaded may be one of its twins, and the offsets were
 read from the twin.
 
-On Server 2022 the real files can be rebuilt from the update packages, and I
-compared them with the downloads: 726 files of 8 modules, over 97 updates.
-151 were the same file. 575 differed in the resource section only and
-reference the same PDB. None differed in code. `ci.dll` and `ntoskrnl.exe`
-(194 files) could not be rebuilt and were left out. The raw results are in
-`evidence/`. Outside Server 2022 I compared 18 files, with the same outcome.
-The extraction script of EDRSandblast has a comment describing the same
-thing.
+That a twin has the same code was checked on Server 2022, where the file an
+update really ships can be rebuilt from the update package. 726 files (8
+modules, 97 updates) were rebuilt and compared with the downloads: 151 are
+the same file, 575 differ in the resource section only and reference the
+same PDB, none differs in code. `ci.dll` and `ntoskrnl.exe` (194 files) could
+not be rebuilt and are not part of the check. The raw results are in
+`evidence/`.
 
-So it holds wherever I looked, and I did not look everywhere.
+Outside Server 2022 only 18 files were compared, with the same result, so
+for the other Windows versions it remains an assumption. The extraction
+script of EDRSandblast has a comment describing the same thing, and it
+treats the offsets of such files as identical.
 
 ## How the values were checked
 
@@ -390,22 +391,19 @@ For the 18 modules that are shipped:
 | [KernelArchive](https://kernelarchive.com) | kernel and `ci.dll` functions on 15 builds | 90 equal, 0 different |
 | `llvm-pdbutil` on the same PDBs | every file of the 17 other modules, 100 kernels | 33,848 symbols equal, 0 different |
 | `pdbparse` on the same PDBs | every `lsasrv.dll` and `termsrv.dll` (some crash `llvm-pdbutil`) | 8,237 symbols equal, 0 different |
+| The update packages themselves | which tracked files 4 client builds ship, and their versions (17763.1012, 19041.5965, 26100.1150, 28000.1643) | as the database lists |
 
-Only the first three are somebody else's data, and they cover the kernel,
-`ci.dll`, `fltmgr.sys` and two `wdigest.dll` names. I found nothing published
-for the other user-mode modules. Those were checked with a second and a
-third PDB parser, which would catch a parsing bug but not a wrong PDB.
-Structure members outside the kernel were compared for `fltmgr.sys` only.
+The first three rows are somebody else's data. They cover the kernel,
+`ci.dll`, `fltmgr.sys` and two `wdigest.dll` names. The other user-mode
+modules were not compared with outside data, only read again with two other
+PDB parsers, which would catch a parsing bug but not a wrong PDB. Structure
+members outside the kernel were compared for `fltmgr.sys` only.
 
 EDRSandblast has 148 file versions that are not in our files. 137 of them
 are the version number of the twin on the symbol server: EDRSandblast names
 a row after the file it downloaded, we name it after the file Winbindex says
-the update ships. The values are identical. I could not place the other 11;
+the update ships. The values are identical. The other 11 are unexplained;
 each has the same values as a file we have on the same build line.
-
-I also downloaded the update packages of four client builds (17763.1012,
-19041.5965, 26100.1150, 28000.1643). They contain the files the database
-says they ship.
 
 What you add yourself goes through the same code, but nobody has compared
 those values with anything. Check a few the first time. In WinDbg on a
@@ -437,8 +435,8 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 - KB3176929 (14393.10) and KB5005104 (20348.202) have no x64 package in the
   Update Catalog.
 - Six Server kernels (five on 23H2, one on 2022) have the version the update
-  package announces and another hash. They are flagged `verified = 0`. I do
-  not know why.
+  package announces and another hash, for a reason that is not known. They
+  are flagged `verified = 0`.
 - Server 2016 14393.8524: `ntdll.dll` and `win32k.sys` are in the package in
   a form the tool fails to read.
 - A build that exists under several numbers is listed from the release date
