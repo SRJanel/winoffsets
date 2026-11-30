@@ -49,15 +49,32 @@ $ winoffsets update                        # fetch the updates released since
 ```
 git clone https://github.com/SRJanel/winoffsets.git
 cd winoffsets
+./install.sh
+winoffsets 19045.5965
+```
+
+`install.sh` needs Python 3.11 or later. It creates a virtual environment in
+the folder (`.venv`) with the Python packages, and links the `winoffsets`
+command into `~/.local/bin`. That is enough to look things up: the database
+comes with the repo and no network is used.
+
+The script also installs a clipboard program when none is usable,
+`wl-clipboard` on Wayland or `xclip` on X11: the TUI copies a value on a
+click through it. This goes through the package manager of the system (`apt`,
+`dnf`, `pacman`, `zypper` or `apk`) and `sudo`, which asks for your password.
+On Debian and Ubuntu `python3-venv` is installed the same way when it is
+missing. To remove winoffsets, delete the folder and the link
+`~/.local/bin/winoffsets`.
+
+Without the script, or on Windows:
+
+```
 pip install -r requirements.txt
 python -m winoffsets 19045.5965
 ```
 
-Python 3.11 or later. That is enough to look things up: the database comes
-with the repo and no network is used.
-
-`pip install -e .` also gives you the `winoffsets` command used in this
-README, from any folder. Keep the `-e`: the tool looks for its database next
+`pip install -e .` in place of the first line also gives the `winoffsets`
+command, from any folder. Keep the `-e`: the tool looks for its database next
 to the code.
 
 Fetching new data for Windows Server needs two programs on top: `7z`, and
@@ -139,9 +156,10 @@ so it takes time. Tab goes to the next part of the screen.
 
 A click on an offset copies its value, and so does Enter once the offsets
 have the focus. The copy goes through `wl-copy`, `xclip`, `xsel`, `pbcopy` or
-`clip.exe`, whichever is installed, and the TUI then says "copied". Without
-any of them it asks the terminal, which not every terminal honours, and says
-that the value may not have been copied.
+`clip.exe`, whichever is installed, and the TUI then says "copied".
+`install.sh` installs one when none is there. Without any of them the TUI
+asks the terminal, which not every terminal honours, and says that the value
+may not have been copied.
 
 Values are green when read from the PDB and amber when a byte pattern located
 them. A file without values says why, in red, or in amber when pressing `r`
