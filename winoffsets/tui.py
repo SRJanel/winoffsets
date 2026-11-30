@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import textwrap
 from pathlib import Path
 
 from rich.style import Style
 from rich.text import Text
-from textual import work
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color
 from textual.containers import Horizontal, Vertical
 from textual.coordinate import Coordinate
+from textual.geometry import Offset
 from textual.widgets import DataTable, Footer, Input, Label, Static
 
 from . import browse, sync
@@ -33,6 +37,30 @@ MATCH = Style(underline=True, dim=False)  # what was typed, in the colour it is 
 QUIET = Style(dim=True)
 NOTE_WIDTH = 56  # the longest tracked name: a note must not widen the column
 
+# Programs that put their input on the clipboard, and the variable naming the
+# display each one needs.
+CLIPBOARDS = (
+    (("wl-copy",), "WAYLAND_DISPLAY"),
+    (("xclip", "-selection", "clipboard"), "DISPLAY"),
+    (("xsel", "--clipboard", "--input"), "DISPLAY"),
+    (("pbcopy",), None),
+    (("clip.exe",), None),
+)
+
+
+def to_clipboard(text: str) -> bool:
+    """Hand *text* to the first clipboard program that takes it. False when none did."""
+    for command, display in CLIPBOARDS:
+        if (display is None or os.environ.get(display)) and shutil.which(command[0]):
+            try:
+                done = subprocess.run(command, input=text.encode(), timeout=3,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if done.returncode == 0:
+                return True
+    return False
+
 
 class Box(Input):
     """The input line of a pane. Letters are text here, so the list keys are off."""
@@ -42,6 +70,10 @@ class Box(Input):
         Binding("down", "below", "Down", show=False),
         Binding("escape", "clear", "Clear"),
     ]
+
+    def on_focus(self) -> None:
+        if self.id == "filter":
+            self.app.warm_up()
 
     def action_leave(self) -> None:
         self.app.set_focus(self.app.query_one("#updates"))
@@ -56,9 +88,24 @@ class Box(Input):
             self.action_leave()
 
 
+class Offsets(DataTable):
+    """The offsets of the selected update. A click or Enter on a line copies its value."""
+
+    BINDINGS = [Binding("enter", "copy", "Copy")]
+
+    def on_click(self, event: events.Click) -> None:
+        self.app.copy_value(event.style.meta.get("row", -1), event.screen_offset)
+
+    def action_copy(self) -> None:
+        # No pointer to show the hint at: it goes next to the line.
+        line = self.region.y + 1 + self.cursor_row - round(self.scroll_y)
+        self.app.copy_value(self.cursor_row, Offset(self.region.x + 2, line))
+
+
 class Tui(App):
     TITLE = "winoffsets"
     CSS = """
+    Screen { layers: lists above; }
     #panes { height: 1fr; }
     .pane { background: $surface; border-top: solid $panel; border-title-color: $foreground; }
     .pane:focus-within { border-top: solid $border; border-title-style: bold; }
@@ -79,6 +126,11 @@ class Tui(App):
     }
     #updates { overflow-x: hidden; }
     #offsets { scrollbar-size-horizontal: 1; }
+    /* The line under the pointer or the cursor is lit, and keeps its colours.
+       Without the focus the cursor is not shown. */
+    #offsets > .datatable--cursor { background: $surface; text-style: none; }
+    #offsets > .datatable--hover { background: $panel; text-style: none; }
+    #offsets:focus > .datatable--cursor { background: $panel-lighten-2; text-style: none; }
     #same, #status {
         height: 1; padding: 0 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis;
     }
@@ -87,23 +139,32 @@ class Tui(App):
     #status.busy { color: $text-accent; }
     #status.ok { color: $text-success; }
     #status.error { color: $text-error; }
+    #hint {
+        layer: above; position: absolute; width: auto; height: 1; padding: 0 1; display: none;
+        background: $success-muted; color: $foreground;
+    }
+    #hint.unsure { background: $warning-muted; }
     """
     BINDINGS = [
         Binding("/", "focus('search')", "Search",
                 tooltip="Search the updates: build, KB, Windows version, date"),
         Binding("f", "focus('filter')", "Filter",
-                tooltip="Keep the offsets whose name or module contains what you type"),
+                tooltip="Keep the offsets with this name, module or value (0x4B8). "
+                        "A value also keeps only the updates that have it."),
         Binding("escape", "focus('updates')", "List", show=False),
         Binding("r", "resolve", "Resolve",
                 tooltip="Download and read what is missing for the selected update"),
         Binding("e", "export", "Export",
                 tooltip="Write the offsets of the selected update to a JSON file here"),
-        Binding("p", "pull(False)", "Pull files",
+        Binding("p", "pull(False)", "Pull",
                 tooltip="Download the binaries of the selected update into pulled/"),
-        Binding("P", "pull(True)", "with PDBs", tooltip="The same, with their PDBs"),
-        Binding("U", "update", "Update all",
-                tooltip="Fetch the updates released since and resolve them. This can take long."),
+        Binding("P", "pull(True)", "with PDBs", key_display="Shift+P",
+                tooltip="The same, with their PDBs"),
         Binding("q", "stop", "Quit"),
+        # Last: it is the one a narrow terminal cuts.
+        Binding("U", "update", "Update all (takes time)", key_display="Shift+U",
+                tooltip="Fetch the updates released since and resolve them: the index of every "
+                        "module, then each new Server update package (0.1 to 2 GB each)"),
     ]
     LIST_KEYS = {"focus", "resolve", "export", "pull", "update", "stop"}
 
@@ -115,11 +176,15 @@ class Tui(App):
         self.shown_as: dict[str, str] = {}  # the build number each row is listed under
         self.current: browse.Update | None = None
         self.views: list[browse.ModuleView] = []
+        self.values: dict[int, str] = {}  # line of the offsets list -> the value a click copies
+        self.files: dict[int, frozenset[str]] | None = None  # update -> its files, when asked for
+        self.warming = False
+        self.narrowed = False  # the updates list is limited by a value in the filter
         self.busy = False
         self.ink: dict[str, Style] = {}
         self.stats = ""
         self.told = ("", "")
-        self.said = 0
+        self.said = self.hinted = 0
         self.updates_width = 80
 
     def compose(self) -> ComposeResult:
@@ -134,14 +199,13 @@ class Tui(App):
                 yield Static(id="same")
                 with Horizontal(classes="prompt"):
                     yield Label("f", classes="key")
-                    yield Box(placeholder="filter: offset or module name",
+                    yield Box(placeholder="filter: offset name, module name, or value such as 0x4B8",
                               id="filter", compact=True)
-                # Read, not picked from: no cursor, the arrows scroll it. (A table with
-                # cursor_type "none" is painted unevenly right of its columns.)
-                yield DataTable(id="offsets", cursor_type="row", show_cursor=False,
-                                zebra_stripes=True)
+                yield Offsets(id="offsets", cursor_type="row", zebra_stripes=True,
+                              cursor_foreground_priority="renderable")
         yield Static(id="status")
-        yield Footer()
+        yield Footer(compact=True)  # one space between keys: they all fit 122 columns
+        yield Label(id="hint")
 
     def on_mount(self) -> None:
         self.theme_changed_signal.subscribe(self, lambda _theme: self.repaint())
@@ -178,6 +242,7 @@ class Tui(App):
     def reload(self) -> None:
         self.all_updates = browse.list_updates(self.cfg, self.db)
         self.stats = browse.stats(self.cfg, self.db, brief=True)
+        self.files = None
         table = self.query_one("#updates", DataTable)
         table.clear(columns=True)
         # Widths are those of the whole list, so that typing a search moves nothing.
@@ -192,13 +257,43 @@ class Tui(App):
         self.arrange()
         self.show_updates()
 
+    # A value in the filter is looked up in every update, which needs the files
+    # of each one: about a second for the whole list, done once, off the screen.
+
+    def warm_up(self) -> None:
+        if self.files is None and not self.warming:
+            self.warming = True
+            self._map_files(self.all_updates)
+
+    @work(thread=True)
+    def _map_files(self, updates: list[browse.Update]) -> None:
+        db = DB(self.cfg.db_path)
+        try:
+            files = browse.files_of(self.cfg, db, updates)
+        finally:
+            db.close()
+        self.call_from_thread(self._mapped, updates, files)
+
+    def _mapped(self, updates: list[browse.Update], files: dict[int, frozenset[str]]) -> None:
+        self.warming = False
+        if updates is self.all_updates:  # the list was not loaded again meanwhile
+            self.files = files
+
     def show_updates(self) -> None:
         text = self.query_one("#search", Input).value
+        asked = self.query_one("#filter", Input).value.strip()
         table = self.query_one("#updates", DataTable)
         keep = str(self.current.id) if self.current else None
         table.clear()
         terms = browse.terms(self.all_updates, text)
         matches = browse.search(self.all_updates, text)
+        words, values = browse.split_filter(asked)
+        self.narrowed = bool(values)
+        if values:  # only the updates where the filter keeps something
+            if self.files is None:
+                self.files = browse.files_of(self.cfg, self.db, self.all_updates)
+            hit = browse.files_with(self.cfg, self.db, words, values)
+            matches = [u for u in matches if self.files[u.id] & hit]
         self.shown = {str(u.id): u for u in matches}
         self.shown_as = {}
         for u in matches:
@@ -220,7 +315,8 @@ class Tui(App):
             table.move_cursor(row=list(self.shown).index(keep))
         total = len(self.all_updates)
         count = f"{total:,}" if len(matches) == total else f"{len(matches):,} of {total:,}"
-        self.query_one("#updates-pane").border_title = Text.assemble(" Updates  ", (count, QUIET), " ")
+        self.query_one("#updates-pane").border_title = Text.assemble(
+            " Updates  ", (count, QUIET), (f'  with "{asked}"' if values else "", QUIET), " ")
         self.select(self.shown.get(keep) or (matches[0] if matches else None))
 
     def select(self, update: browse.Update | None) -> None:
@@ -232,16 +328,26 @@ class Tui(App):
         table = self.query_one("#offsets", DataTable)
         pane = self.query_one("#offsets-pane")
         same = self.query_one("#same", Static)
+        asked = self.query_one("#filter", Input).value.strip()
+        words, values = browse.split_filter(asked)
         table.clear(columns=True)  # columns too: their width follows what is shown
         table.add_column("Offset")
         table.add_column(Text("Value", justify="right"))
         table.add_column("Source")
+        self.values = {}
         update = self.current
         if update is None:
             pane.border_title = " Offsets "
             same.set_class(False, "shown")
-            self.tell(table, "No update matches. Search a build (19045.5965), a KB, "
-                             "a Windows version (server 2022) or a date (2025-06).")
+            searched = self.query_one("#search", Input).value.strip()
+            if values:
+                self.tell(table, f'No update has an offset matching "{asked}"'
+                                 + (" among those the search keeps." if searched else "."))
+            else:
+                self.tell(table, "No update matches. Search a build (19045.5965), a KB, "
+                                 "a Windows version (server 2022) or a date (2025-06)."
+                                 + (" A value goes in the filter: press f."
+                                    if "0x" in searched.lower() else ""))
             return
         shown_as = self.shown_as.get(str(update.id), update.build)
         builds = browse.builds(self.cfg, update)
@@ -249,14 +355,13 @@ class Tui(App):
         same.update(Text(f"Same update and files: {', '.join(b for b in builds if b != shown_as)} "
                          f"(file versions say {update.line})"))
 
-        asked = self.query_one("#filter", Input).value
-        words = asked.lower().split()
         total = kept = 0
         for view in self.views:
             total += len(view.offsets)
-            rows = [o for o in view.offsets
-                    if all(w in f"{view.module} {o['name']}".lower() for w in words)]
-            if words and not rows and not all(w in view.module.lower() for w in words):
+            rows = [o for o in view.offsets if browse.keeps(view.module, o, words, values)]
+            # A file without values is still named when the words are its name.
+            if (words or values) and not rows and (
+                    values or not all(w in view.module.lower() for w in words)):
                 continue
             kept += len(rows)
             if table.row_count:
@@ -267,11 +372,13 @@ class Tui(App):
             table.add_row(head, "", "")
             self.tell(table, *self.note(view), indent="  ")
             for o in rows:
-                table.add_row(*self.offset_cells(o, words))
+                name, value, source = self.offset_cells(o, words, values)
+                self.values[table.row_count] = value.plain
+                table.add_row(name, value, source)
         if not table.row_count:
-            self.tell(table, f'Nothing tracked matches "{asked.strip()}". '
+            self.tell(table, f'Nothing tracked matches "{asked}". '
                              "What is tracked is listed in offsets.toml.")
-        count = f"{kept} of {total} values" if words else f"{total} values"
+        count = f"{kept} of {total} values" if words or values else f"{total} values"
         pane.border_title = Text.assemble(
             f" {shown_as}  {update.kb}  {update.released}  {update.edition}  ", (count, QUIET), " ")
 
@@ -292,7 +399,7 @@ class Tui(App):
         for line in textwrap.wrap(text, NOTE_WIDTH):
             table.add_row(Text(indent + line, style=style), "", "")
 
-    def offset_cells(self, o, words: list[str]) -> tuple[Text, Text, Text]:
+    def offset_cells(self, o, words: list[str], values: list[int]) -> tuple[Text, Text, Text]:
         # The structure or the class is the same on many lines: the last part is what is read.
         owner, dot, leaf = o["name"].rpartition("." if o["kind"] == "field" else "::")
         name = Text.assemble("  ", (owner + dot, QUIET), leaf)
@@ -300,10 +407,37 @@ class Tui(App):
         by_pattern = o["source"] == "scan"
         value = Text(f"0x{o['value']:X}", justify="right",
                      style=self.ink["warn" if by_pattern else "value"])
+        if o["value"] in values:
+            value.stylize(MATCH)
         source = Text("pattern", style=self.ink["warn"]) if by_pattern else Text(o["source"], style=QUIET)
         if o["bits"]:
             source.append(f", bits {o['bits']}", QUIET)
         return name, value, source
+
+    def copy_value(self, line: int, at: Offset) -> None:
+        value = self.values.get(line)
+        if value is None:  # a file name, a note, an empty line
+            return
+        sure = to_clipboard(value)
+        # The terminal is asked too (OSC 52): over SSH it is the only way to the
+        # clipboard of the machine in front of the user. It does not answer, so
+        # "copied" is only said when a program took the value.
+        self.copy_to_clipboard(value)
+        self.hint(f"copied {value}" if sure else
+                  f"{value} may not be copied: install wl-clipboard or xclip", at, sure)
+
+    def hint(self, text: str, at: Offset, sure: bool) -> None:
+        """A few words next to the pointer, gone after a moment."""
+        label = self.query_one("#hint", Label)
+        label.update(Text(text))
+        label.set_class(not sure, "unsure")
+        column = max(0, min(at.x + 2, self.size.width - len(text) - 2))
+        label.styles.offset = (column, at.y - 1 if at.y > 0 else at.y + 1)
+        label.display = True
+        self.hinted += 1
+        hinted = self.hinted
+        self.set_timer(2 if sure else 5,
+                       lambda: hinted == self.hinted and setattr(label, "display", False))
 
     def say(self, text: str = "", kind: str = "") -> None:
         """The bottom line: a message, or what the database holds when there is none."""
@@ -322,7 +456,8 @@ class Tui(App):
         line.update(stats)
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "search":
+        # A value in the filter also decides which updates are listed.
+        if event.input.id == "search" or self.narrowed or browse.split_filter(event.value)[1]:
             self.show_updates()
         else:
             self.show_offsets()

@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 import struct
 from dataclasses import replace
 import tempfile
@@ -126,6 +127,29 @@ class BrowseTests(Fixture):
 
     def test_newest_first_and_media_last(self):
         self.assertEqual([u.kb for u in self.find("")], ["KB3", "KB2", "KB1", "BASE"])
+
+    def test_an_offsets_filter_is_words_and_values(self):
+        self.assertEqual(browse.split_filter("Token 0x4B8 0x 0xzz"), (["token", "0xzz"], [0x4B8]))
+
+    def test_updates_that_have_a_value_include_those_carrying_the_file(self):
+        digest = self.cfg.modules["demo.dll"].digest
+        for sha, value in (("b", 2), ("c", 3)):
+            self.db.save_result(sha * 64, "ok", None, digest, None,
+                                [("Plain", "symbol", value, None, "pdb"),
+                                 ("_S.Member", "field", 8, None, "pdb")])
+        updates = self.find("")
+        files = browse.files_of(self.cfg, self.db, updates)
+
+        def having(text):
+            hit = browse.files_with(self.cfg, self.db, *browse.split_filter(text))
+            return [u.kb for u in updates if files[u.id] & hit]
+
+        self.assertEqual(having("0x2"), ["KB2", "KB1"])  # KB2 does not ship the file of KB1
+        self.assertEqual(having("member 0x8"), ["KB3", "KB2", "KB1"])
+        self.assertEqual(having("demo 0x3"), ["KB3"])  # a word may be in the module name
+        self.assertEqual(having("plain 0x8"), [])  # 0x8 is the value of another name
+        self.assertEqual(having("0x2 0x3"), ["KB3", "KB2", "KB1"])  # either value
+        self.assertEqual(having("0x" + "f" * 20), [])  # more than a stored value can be
 
     def test_file_not_reshipped_is_carried_and_flagged(self):
         (view,) = browse.details(self.cfg, self.db, self.find("KB2")[0])
@@ -353,6 +377,68 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertNotEqual(app.ink["value"], before)
             self.assertEqual(app.query_one("#offsets").get_row_at(1)[1].style, app.ink["value"])
+
+    async def test_a_value_in_the_filter_lists_the_updates_that_have_it(self):
+        async with self.opened() as (app, pilot):
+            updates, pane = app.query_one("#updates"), app.query_one("#updates-pane")
+            await pilot.press("f", *"0x2", "enter")
+            await pilot.pause()
+            self.assertEqual([str(updates.get_row_at(i)[2]) for i in range(updates.row_count)],
+                             ["KB2", "KB1"])  # KB2 carries the file of KB1
+            self.assertIn("2 of 4", pane.border_title)
+            self.assertIn('with "0x2"', pane.border_title)
+            self.assertEqual(self.offsets(app)[-1], ["Plain", "0x2", "pdb"])
+            box = app.query_one("#filter")
+            box.value = "plain 0x8"  # 0x8 is the value of another name
+            await pilot.pause()
+            self.assertEqual(updates.row_count, 0)
+            self.assertEqual(" ".join(row[0] for row in self.offsets(app)),
+                             'No update has an offset matching "plain 0x8".')
+            box.value = ""
+            await pilot.pause()
+            self.assertEqual(updates.row_count, 4)
+
+    async def test_a_click_or_enter_copies_the_value_and_says_what_happened(self):
+        async with self.opened() as (app, pilot):
+            hint = app.query_one("#hint")
+            with unittest.mock.patch.object(tui, "to_clipboard", return_value=True) as program:
+                await pilot.click("#offsets", offset=(5, 1))  # the file name: nothing to copy
+                await pilot.pause()
+                self.assertFalse(hint.display)
+                await pilot.click("#offsets", offset=(5, 2))
+                await pilot.pause()
+            program.assert_called_once_with("0x3")
+            self.assertEqual((str(hint.render()), hint.display, app.clipboard),
+                             ("copied 0x3", True, "0x3"))
+            with unittest.mock.patch.object(tui, "to_clipboard", return_value=False):
+                await pilot.press("down", "enter")  # the list has the focus since the click
+                await pilot.pause()
+            self.assertEqual(str(hint.render()),
+                             "0x8 may not be copied: install wl-clipboard or xclip")
+            self.assertTrue(hint.has_class("unsure"))
+
+    async def test_shift_keys_are_spelled_out_and_the_long_action_is_announced(self):
+        async with self.opened(122) as (app, _):
+            legend = {key.key_display: key.description for key in app.query("FooterKey")}
+            self.assertEqual(legend["Shift+P"], "with PDBs")
+            self.assertEqual(legend["Shift+U"], "Update all (takes time)")
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in program is a shell script")
+class ClipboardTests(unittest.TestCase):
+    def test_copied_means_a_program_took_the_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "xclip"
+            program.write_text(f'#!/bin/sh\n/bin/cat > "{tmp}/got"\n')
+            program.chmod(0o755)
+            with unittest.mock.patch.dict("os.environ", {"PATH": tmp, "DISPLAY": ":0"}, clear=True):
+                self.assertTrue(tui.to_clipboard("0x4B8"))
+            self.assertEqual((Path(tmp) / "got").read_text(), "0x4B8")
+            with unittest.mock.patch.dict("os.environ", {"PATH": tmp}, clear=True):
+                self.assertFalse(tui.to_clipboard("0x4B8"))  # no display: it is not even tried
+            program.write_text("#!/bin/sh\nexit 1\n")
+            with unittest.mock.patch.dict("os.environ", {"PATH": tmp, "DISPLAY": ":0"}, clear=True):
+                self.assertFalse(tui.to_clipboard("0x4B8"))  # it refused
 
 
 class PackageTests(unittest.TestCase):

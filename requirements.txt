@@ -1,2 +1,2 @@
 requests
-textual>=4.0
+textual>=8.0

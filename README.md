@@ -120,14 +120,27 @@ with status 1.
 The TUI has the updates on top and the offsets of the selected one below
 (side by side from about 175 columns). `/` searches the updates by build, KB,
 Windows version (`server 2022`) or date (`2025-06`). `f` filters the offsets
-by name or module. The filter stays while you move through the updates, so
-one offset can be followed from build to build. In a box, Enter goes back to
-the list and Escape empties the box.
+by offset name, module name or value: `token`, `lsasrv`, `0x4B8`. The filter
+stays while you move through the updates, so one offset can be followed from
+build to build. In a box, Enter goes back to the list and Escape empties the
+box.
+
+A value in the filter also limits the list of updates to those that have it.
+`0x4B8` lists every update in which a tracked offset has that value, and
+`token 0x4B8` every update in which a name containing "token" has it. A value
+is written with `0x` and has to match exactly.
 
 In the list: arrows to move, `r` resolves the selected update, `e` exports it
-as JSON, `p` and `P` download its binaries (`P` with the PDBs), `U` updates
-everything, `q` quits. Tab goes to the next part of the screen, and the
-offsets scroll with the arrows once they have the focus.
+as JSON, `p` and `Shift+P` download its binaries (`Shift+P` with the PDBs),
+`q` quits. `Shift+U` updates everything, as `winoffsets update` does: it reads
+the index of every module again and downloads each new Server update package,
+so it takes time. Tab goes to the next part of the screen.
+
+A click on an offset copies its value, and so does Enter once the offsets
+have the focus. The copy goes through `wl-copy`, `xclip`, `xsel`, `pbcopy` or
+`clip.exe`, whichever is installed, and the TUI then says "copied". Without
+any of them it asks the terminal, which not every terminal honours, and says
+that the value may not have been copied.
 
 Values are green when read from the PDB and amber when a byte pattern located
 them. A file without values says why, in red, or in amber when pressing `r`

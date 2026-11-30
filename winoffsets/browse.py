@@ -181,6 +181,55 @@ def details(cfg: Config, db: DB, update: Update) -> list[ModuleView]:
     return views
 
 
+def split_filter(text: str) -> tuple[list[str], list[int]]:
+    """An offsets filter: its words (names, modules) and its values, written 0x..."""
+    words: list[str] = []
+    values: list[int] = []
+    for term in text.lower().split():
+        if not term.startswith("0x"):
+            words.append(term)
+            continue
+        try:
+            values.append(int(term, 16))
+        except ValueError:
+            if term != "0x":  # "0x" alone is a value being typed
+                words.append(term)
+    return words, values
+
+
+def keeps(module: str, offset, words: list[str], values: list[int]) -> bool:
+    """Every word is in the module or the name, and the value is one of those asked for."""
+    where = f"{module} {offset['name']}".lower()
+    return all(w in where for w in words) and (not values or offset["value"] in values)
+
+
+def files_of(cfg: Config, db: DB, updates: list[Update]) -> dict[int, frozenset[str]]:
+    """The files in effect at each update, carried ones included, by update id."""
+    modules = list(cfg.modules)
+    found = {}
+    for update in updates:
+        row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
+        found[update.id] = frozenset(b["sha256"] for b, _ in db.files_for(row, modules).values())
+    return found
+
+
+def files_with(cfg: Config, db: DB, words: list[str], values: list[int]) -> set[str]:
+    """The tracked files that hold an offset the filter keeps."""
+    usable = [v for v in values if v < 1 << 63]  # more does not fit a stored value
+    if values and not usable:
+        return set()
+    sql = ("SELECT DISTINCT o.sha256 FROM offsets o JOIN binaries b ON b.sha256 = o.sha256 "
+           f"WHERE b.module IN ({','.join('?' * len(cfg.modules))})")
+    args: list = list(cfg.modules)
+    if usable:
+        sql += f" AND o.value IN ({','.join('?' * len(usable))})"
+        args += usable
+    for word in words:
+        sql += " AND instr(lower(b.module || ' ' || o.name), ?) > 0"
+        args.append(word)
+    return {row[0] for row in db.conn.execute(sql, args)}
+
+
 def builds(cfg: Config, update: Update) -> list[str]:
     """Every build string a machine with this update can report.
 
