@@ -120,15 +120,16 @@ with status 1.
 The TUI has the updates on top and the offsets of the selected one below
 (side by side from about 175 columns). `/` searches the updates by build, KB,
 Windows version (`server 2022`) or date (`2025-06`). `f` filters the offsets
-by offset name, module name or value: `token`, `lsasrv`, `0x4B8`. The filter
-stays while you move through the updates, so one offset can be followed from
-build to build. In a box, Enter goes back to the list and Escape empties the
-box.
+by offset name, module name or value: `token`, `lsasrv`, `0x4B8`. Part of a
+name or of a value is enough: `0xE2`, `E264` and `640` all find 0xE2640. The
+filter stays while you move through the updates, so one offset can be
+followed from build to build. In a box, Enter goes back to the list and
+Escape empties the box.
 
-A value in the filter also limits the list of updates to those that have it.
-`0x4B8` lists every update in which a tracked offset has that value, and
-`token 0x4B8` every update in which a name containing "token" has it. A value
-is written with `0x` and has to match exactly.
+The filter also limits the list of updates to those in which it finds
+something. `0x4B8` lists the updates that have a value starting with 4B8, and
+`token 0x4B8` those in which a name containing "token" has one. Typed without
+`0x`, `4B8` is looked for anywhere in a value.
 
 In the list: arrows to move, `r` resolves the selected update, `e` exports it
 as JSON, `p` and `Shift+P` download its binaries (`Shift+P` with the PDBs),

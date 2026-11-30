@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import textwrap
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from rich.style import Style
@@ -36,6 +38,13 @@ INK = {
 MATCH = Style(underline=True, dim=False)  # what was typed, in the colour it is found in
 QUIET = Style(dim=True)
 NOTE_WIDTH = 56  # the longest tracked name: a note must not widen the column
+
+
+def mark(text: Text, terms: list[str]) -> Text:
+    """Underline what was typed wherever it is found in *text*."""
+    if terms:  # without any, Rich would add an empty span at every character
+        text.highlight_words(terms, MATCH, case_sensitive=False)
+    return text
 
 # Programs that put their input on the clipboard, and the variable naming the
 # display each one needs.
@@ -70,10 +79,6 @@ class Box(Input):
         Binding("down", "below", "Down", show=False),
         Binding("escape", "clear", "Clear"),
     ]
-
-    def on_focus(self) -> None:
-        if self.id == "filter":
-            self.app.warm_up()
 
     def action_leave(self) -> None:
         self.app.set_focus(self.app.query_one("#updates"))
@@ -149,8 +154,8 @@ class Tui(App):
         Binding("/", "focus('search')", "Search",
                 tooltip="Search the updates: build, KB, Windows version, date"),
         Binding("f", "focus('filter')", "Filter",
-                tooltip="Keep the offsets with this name, module or value (0x4B8). "
-                        "A value also keeps only the updates that have it."),
+                tooltip="Keep the offsets whose name, module or value contains what is typed "
+                        "(token, lsasrv, 4B8), and the updates that have one"),
         Binding("escape", "focus('updates')", "List", show=False),
         Binding("r", "resolve", "Resolve",
                 tooltip="Download and read what is missing for the selected update"),
@@ -177,9 +182,10 @@ class Tui(App):
         self.current: browse.Update | None = None
         self.views: list[browse.ModuleView] = []
         self.values: dict[int, str] = {}  # line of the offsets list -> the value a click copies
-        self.files: dict[int, frozenset[str]] | None = None  # update -> its files, when asked for
-        self.warming = False
-        self.narrowed = False  # the updates list is limited by a value in the filter
+        self.lookup: browse.Lookup | None = None  # what limits the updates to a filter, once read
+        self.reading: Iterator | None = None  # the reading of it, while it lasts
+        self.listed: tuple | None = None  # what the updates list was last drawn from
+        self.matched = 0  # updates the search keeps, whatever the filter
         self.busy = False
         self.ink: dict[str, Style] = {}
         self.stats = ""
@@ -236,13 +242,14 @@ class Tui(App):
     def repaint(self) -> None:
         """Another theme was chosen: the cells carry their colours, so they are drawn again."""
         self.mix_inks()
+        self.listed = None
         self.show_updates()
         self.say(*self.told)
 
     def reload(self) -> None:
         self.all_updates = browse.list_updates(self.cfg, self.db)
         self.stats = browse.stats(self.cfg, self.db, brief=True)
-        self.files = None
+        self.lookup = self.listed = None
         table = self.query_one("#updates", DataTable)
         table.clear(columns=True)
         # Widths are those of the whole list, so that typing a search moves nothing.
@@ -256,67 +263,74 @@ class Tui(App):
         self.updates_width = sum(widths) + 2 * len(widths) + 1
         self.arrange()
         self.show_updates()
+        self.call_after_refresh(self.warm_up)
 
-    # A value in the filter is looked up in every update, which needs the files
-    # of each one: about a second for the whole list, done once, off the screen.
+    # The filter also says which updates are listed. That takes every tracked
+    # value and the files of every update: over a second of work for the whole
+    # list. It is read once the list is drawn, a step at a time, so that a key
+    # never waits more than a step.
 
     def warm_up(self) -> None:
-        if self.files is None and not self.warming:
-            self.warming = True
-            self._map_files(self.all_updates)
+        self.reading = browse.lookup(self.cfg, self.db, self.all_updates)
+        self.read_on(self.reading)
 
-    @work(thread=True)
-    def _map_files(self, updates: list[browse.Update]) -> None:
-        db = DB(self.cfg.db_path)
+    def read_on(self, reading: Iterator) -> None:
+        if reading is not self.reading:  # the list was loaded again: another reading goes on
+            return
+        found, until = None, time.monotonic() + 0.01
         try:
-            files = browse.files_of(self.cfg, db, updates)
-        finally:
-            db.close()
-        self.call_from_thread(self._mapped, updates, files)
-
-    def _mapped(self, updates: list[browse.Update], files: dict[int, frozenset[str]]) -> None:
-        self.warming = False
-        if updates is self.all_updates:  # the list was not loaded again meanwhile
-            self.files = files
+            while found is None and time.monotonic() < until:
+                found = next(reading)
+        except Exception as exc:
+            self.reading = None
+            self.say(f"The filter cannot limit the list of updates: {exc}", "error")
+        else:
+            if found is None:
+                self.set_timer(0.002, lambda: self.read_on(reading))
+                return
+            self.reading, self.lookup = None, found
+        if self.query_one("#filter", Input).value.strip():
+            self.show_updates()
 
     def show_updates(self) -> None:
         text = self.query_one("#search", Input).value
         asked = self.query_one("#filter", Input).value.strip()
         table = self.query_one("#updates", DataTable)
         keep = str(self.current.id) if self.current else None
-        table.clear()
         terms = browse.terms(self.all_updates, text)
         matches = browse.search(self.all_updates, text)
-        words, values = browse.split_filter(asked)
-        self.narrowed = bool(values)
-        if values:  # only the updates where the filter keeps something
-            if self.files is None:
-                self.files = browse.files_of(self.cfg, self.db, self.all_updates)
-            hit = browse.files_with(self.cfg, self.db, words, values)
-            matches = [u for u in matches if self.files[u.id] & hit]
-        self.shown = {str(u.id): u for u in matches}
-        self.shown_as = {}
-        for u in matches:
-            # Versions that share their files are found under any of their build
-            # numbers: the row shows the one that was typed.
-            names = browse.builds(self.cfg, u)
-            build = next((b for b in names if any(t in b for t in terms)),
-                         names[0] if u.ubr is None else u.build)
-            self.shown_as[str(u.id)] = build
-            number, _, rest = build.partition(" ")
-            cells = [
-                Text.assemble((number, "bold"), (f" {rest}" if rest else "", QUIET)),
-                Text(u.released, style=QUIET), Text(u.kb), Text(u.edition),
-            ]
-            for cell in cells:
-                cell.highlight_words(terms, MATCH, case_sensitive=False)
-            table.add_row(*cells, key=str(u.id))
-        if keep in self.shown:  # stay on the same update after a reload
-            table.move_cursor(row=list(self.shown).index(keep))
+        self.matched = len(matches)
+        wanted = browse.filter_terms(asked)
+        limited = bool(wanted) and self.lookup is not None
+        if limited:  # only the updates in which the filter keeps something
+            matches = browse.updates_with(self.lookup, matches, wanted)
+        listing = ([u.id for u in matches], terms)
+        if listing != self.listed:  # typing in the filter often leaves the list as it is
+            self.listed = listing
+            table.clear()
+            self.shown = {str(u.id): u for u in matches}
+            self.shown_as = {}
+            for u in matches:
+                # Versions that share their files are found under any of their build
+                # numbers: the row shows the one that was typed.
+                names = browse.builds(self.cfg, u)
+                build = next((b for b in names if any(t in b for t in terms)),
+                             names[0] if u.ubr is None else u.build)
+                self.shown_as[str(u.id)] = build
+                number, _, rest = build.partition(" ")
+                cells = [
+                    Text.assemble((number, "bold"), (f" {rest}" if rest else "", QUIET)),
+                    Text(u.released, style=QUIET), Text(u.kb), Text(u.edition),
+                ]
+                table.add_row(*(mark(cell, terms) for cell in cells), key=str(u.id))
+            if keep in self.shown:  # stay on the same update
+                table.move_cursor(row=list(self.shown).index(keep))
         total = len(self.all_updates)
         count = f"{total:,}" if len(matches) == total else f"{len(matches):,} of {total:,}"
+        how = (f'  with "{asked}"' if limited else
+               f'  looking for "{asked}"...' if wanted and self.reading else "")
         self.query_one("#updates-pane").border_title = Text.assemble(
-            " Updates  ", (count, QUIET), (f'  with "{asked}"' if values else "", QUIET), " ")
+            " Updates  ", (count, QUIET), (how, QUIET), " ")
         self.select(self.shown.get(keep) or (matches[0] if matches else None))
 
     def select(self, update: browse.Update | None) -> None:
@@ -329,7 +343,7 @@ class Tui(App):
         pane = self.query_one("#offsets-pane")
         same = self.query_one("#same", Static)
         asked = self.query_one("#filter", Input).value.strip()
-        words, values = browse.split_filter(asked)
+        wanted = browse.filter_terms(asked)
         table.clear(columns=True)  # columns too: their width follows what is shown
         table.add_column("Offset")
         table.add_column(Text("Value", justify="right"))
@@ -340,9 +354,10 @@ class Tui(App):
             pane.border_title = " Offsets "
             same.set_class(False, "shown")
             searched = self.query_one("#search", Input).value.strip()
-            if values:
+            if wanted and self.matched:  # the search keeps updates, the filter none of them
                 self.tell(table, f'No update has an offset matching "{asked}"'
-                                 + (" among those the search keeps." if searched else "."))
+                                 + (" among those the search keeps." if searched else
+                                    ". What is tracked is listed in offsets.toml."))
             else:
                 self.tell(table, "No update matches. Search a build (19045.5965), a KB, "
                                  "a Windows version (server 2022) or a date (2025-06)."
@@ -358,27 +373,23 @@ class Tui(App):
         total = kept = 0
         for view in self.views:
             total += len(view.offsets)
-            rows = [o for o in view.offsets if browse.keeps(view.module, o, words, values)]
-            # A file without values is still named when the words are its name.
-            if (words or values) and not rows and (
-                    values or not all(w in view.module.lower() for w in words)):
+            rows = browse.kept(view, wanted)
+            if rows is None:
                 continue
             kept += len(rows)
             if table.row_count:
                 table.add_row("", "", "")
-            head = Text.assemble((view.module, self.ink["module"] + Style(bold=True)), "  ",
-                                 (view.version or "", QUIET))
-            head.highlight_words(words, MATCH, case_sensitive=False)
-            table.add_row(head, "", "")
+            # The version is not searched: what was typed is underlined in the name only.
+            head = mark(Text(view.module, self.ink["module"] + Style(bold=True)), wanted)
+            table.add_row(head.append(f"  {view.version or ''}", QUIET), "", "")
             self.tell(table, *self.note(view), indent="  ")
             for o in rows:
-                name, value, source = self.offset_cells(o, words, values)
+                name, value, source = self.offset_cells(o, wanted)
                 self.values[table.row_count] = value.plain
                 table.add_row(name, value, source)
-        if not table.row_count:
-            self.tell(table, f'Nothing tracked matches "{asked}". '
-                             "What is tracked is listed in offsets.toml.")
-        count = f"{kept} of {total} values" if words or values else f"{total} values"
+        if not table.row_count:  # only until the list of updates is limited to the filter
+            self.tell(table, f'Nothing matches "{asked}" in this update.')
+        count = f"{kept} of {total} values" if wanted else f"{total} values"
         pane.border_title = Text.assemble(
             f" {shown_as}  {update.kb}  {update.released}  {update.edition}  ", (count, QUIET), " ")
 
@@ -399,16 +410,13 @@ class Tui(App):
         for line in textwrap.wrap(text, NOTE_WIDTH):
             table.add_row(Text(indent + line, style=style), "", "")
 
-    def offset_cells(self, o, words: list[str], values: list[int]) -> tuple[Text, Text, Text]:
+    def offset_cells(self, o, wanted: list[str]) -> tuple[Text, Text, Text]:
         # The structure or the class is the same on many lines: the last part is what is read.
         owner, dot, leaf = o["name"].rpartition("." if o["kind"] == "field" else "::")
-        name = Text.assemble("  ", (owner + dot, QUIET), leaf)
-        name.highlight_words(words, MATCH, case_sensitive=False)
+        name = mark(Text.assemble("  ", (owner + dot, QUIET), leaf), wanted)
         by_pattern = o["source"] == "scan"
-        value = Text(f"0x{o['value']:X}", justify="right",
-                     style=self.ink["warn" if by_pattern else "value"])
-        if o["value"] in values:
-            value.stylize(MATCH)
+        value = mark(Text(f"0x{o['value']:X}", justify="right",
+                          style=self.ink["warn" if by_pattern else "value"]), wanted)
         source = Text("pattern", style=self.ink["warn"]) if by_pattern else Text(o["source"], style=QUIET)
         if o["bits"]:
             source.append(f", bits {o['bits']}", QUIET)
@@ -456,11 +464,7 @@ class Tui(App):
         line.update(stats)
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        # A value in the filter also decides which updates are listed.
-        if event.input.id == "search" or self.narrowed or browse.split_filter(event.value)[1]:
-            self.show_updates()
-        else:
-            self.show_offsets()
+        self.show_updates()  # the search and the filter both say which updates are listed
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         table = event.data_table

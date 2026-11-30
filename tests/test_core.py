@@ -10,6 +10,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from rich.text import Text
+
 from winoffsets import browse, cli, edr, index, media, msu, sync, tui
 from winoffsets.config import Edition, Scan, load, parse_pattern, parse_symbol
 from winoffsets.db import DB, version_key
@@ -128,28 +130,57 @@ class BrowseTests(Fixture):
     def test_newest_first_and_media_last(self):
         self.assertEqual([u.kb for u in self.find("")], ["KB3", "KB2", "KB1", "BASE"])
 
-    def test_an_offsets_filter_is_words_and_values(self):
-        self.assertEqual(browse.split_filter("Token 0x4B8 0x 0xzz"), (["token", "0xzz"], [0x4B8]))
-
-    def test_updates_that_have_a_value_include_those_carrying_the_file(self):
+    def resolve_two(self):
+        """Values for the files of KB1 and KB3; the release media stays without any."""
         digest = self.cfg.modules["demo.dll"].digest
-        for sha, value in (("b", 2), ("c", 3)):
+        for sha, value in (("b", 0xE2640), ("c", 0xE2700)):
             self.db.save_result(sha * 64, "ok", None, digest, None,
                                 [("Plain", "symbol", value, None, "pdb"),
                                  ("_S.Member", "field", 8, None, "pdb")])
+
+    def test_part_of_a_name_a_module_or_a_value_keeps_an_offset(self):
+        self.resolve_two()
+        (view,) = browse.details(self.cfg, self.db, self.find("KB1")[0])
+
+        def kept(text):
+            rows = browse.kept(view, browse.filter_terms(text))
+            return rows if rows is None else [o["name"] for o in rows]
+
+        for text in ("0xE2640", "0xE2", "E264", "640", "pla", "demo 640", "plain 0xe"):
+            self.assertEqual(kept(text), ["Plain"], text)
+        self.assertEqual(kept("0x"), ["Plain", "_S.Member"])  # every value starts like this
+        self.assertEqual(kept("demo"), ["Plain", "_S.Member"])
+        for text in ("0x264", "member 640", "0xE2640 0x8", "19041"):  # 0x: from the first digit
+            self.assertIsNone(kept(text), text)
+
+    def test_updates_a_filter_keeps_are_those_with_something_to_show(self):
+        self.resolve_two()
         updates = self.find("")
-        files = browse.files_of(self.cfg, self.db, updates)
+        *steps, found = browse.lookup(self.cfg, self.db, updates)
+        self.assertEqual(set(steps), {None})  # read a little at a time, whole at the end
+        self.assertGreater(len(steps), len(updates))
 
         def having(text):
-            hit = browse.files_with(self.cfg, self.db, *browse.split_filter(text))
-            return [u.kb for u in updates if files[u.id] & hit]
+            return [u.kb for u in browse.updates_with(found, updates, browse.filter_terms(text))]
 
-        self.assertEqual(having("0x2"), ["KB2", "KB1"])  # KB2 does not ship the file of KB1
+        self.assertEqual(having("640"), ["KB2", "KB1"])  # KB2 does not ship the file of KB1
+        self.assertEqual(having("0xE2"), ["KB3", "KB2", "KB1"])
+        self.assertEqual(having("e27"), ["KB3"])
         self.assertEqual(having("member 0x8"), ["KB3", "KB2", "KB1"])
-        self.assertEqual(having("demo 0x3"), ["KB3"])  # a word may be in the module name
+        self.assertEqual(having("demo 0xe27"), ["KB3"])  # a part may be in the module name
         self.assertEqual(having("plain 0x8"), [])  # 0x8 is the value of another name
-        self.assertEqual(having("0x2 0x3"), ["KB3", "KB2", "KB1"])  # either value
-        self.assertEqual(having("0x" + "f" * 20), [])  # more than a stored value can be
+        self.assertEqual(having("0x264"), [])
+        # The media has a file without values: it is listed when the filter is its name.
+        self.assertEqual(having("plain"), ["KB3", "KB2", "KB1"])
+        self.assertEqual(having("demo"), ["KB3", "KB2", "KB1", "BASE"])
+        self.assertEqual(having(""), ["KB3", "KB2", "KB1", "BASE"])
+        # Listed means the same as shown, whatever is typed.
+        for text in ("640", "0xe2", "e", "demo", "dll 8", "plain", "member 0x8", "x", "zz", "0"):
+            terms = browse.filter_terms(text)
+            shown = [u.kb for u in updates
+                     if any(browse.kept(view, terms) is not None
+                            for view in browse.details(self.cfg, self.db, u))]
+            self.assertEqual(having(text), shown, text)
 
     def test_file_not_reshipped_is_carried_and_flagged(self):
         (view,) = browse.details(self.cfg, self.db, self.find("KB2")[0])
@@ -276,16 +307,34 @@ class CommandLineTests(Fixture):
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
     @contextlib.asynccontextmanager
-    async def opened(self, width=100):
+    async def opened(self, width=100, values=(2, 3)):
         digest = self.cfg.modules["demo.dll"].digest
-        for sha, value in (("b", 2), ("c", 3)):  # the release media ("a") stays unresolved
+        for sha, value in zip("bc", values):  # the release media ("a") stays unresolved
             self.db.save_result(sha * 64, "ok", None, digest, None,
                                 [("Plain", "symbol", value, None, "pdb"),
                                  ("_S.Member", "field", 8, None, "scan")])
         app = tui.Tui(self.cfg, self.db)
         async with app.run_test(size=(width, 30)) as pilot:
-            await pilot.pause()
+            await self.settled(app, pilot)
             yield app, pilot
+
+    @staticmethod
+    async def settled(app, pilot):
+        """Wait for what the TUI reads off the screen: the filter needs it to limit the updates."""
+        for _ in range(400):
+            await pilot.pause(0.005)
+            if app.lookup is not None or app.told[1] == "error":
+                break
+        await pilot.pause()
+
+    @staticmethod
+    def title(app, pane):
+        return Text.from_markup(app.query_one(pane).border_title).plain
+
+    @staticmethod
+    def kbs(app):
+        table = app.query_one("#updates")
+        return [str(table.get_row_at(i)[2]) for i in range(table.row_count)]
 
     @staticmethod
     def offsets(app):
@@ -322,6 +371,9 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row[0] for row in self.offsets(app)],
                              ["demo.dll  10.0.19041.900", "_S.Member"])
             self.assertIn("1 of 2 values", app.query_one("#offsets-pane").border_title)
+            # The media has no value yet: it is not listed while the filter is a name.
+            self.assertEqual(self.kbs(app), ["KB3", "KB2", "KB1"])
+            self.assertIn('3 of 4  with "member"', self.title(app, "#updates-pane"))
             await pilot.press("down")  # KB2, which carries the file of KB1
             await pilot.pause()
             names = [row[0] for row in self.offsets(app)]
@@ -378,25 +430,59 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(app.ink["value"], before)
             self.assertEqual(app.query_one("#offsets").get_row_at(1)[1].style, app.ink["value"])
 
-    async def test_a_value_in_the_filter_lists_the_updates_that_have_it(self):
-        async with self.opened() as (app, pilot):
+    async def test_part_of_a_value_in_the_filter_lists_the_updates_that_have_it(self):
+        async with self.opened(values=(0xE2640, 0xE2700)) as (app, pilot):
             updates, pane = app.query_one("#updates"), app.query_one("#updates-pane")
-            await pilot.press("f", *"0x2", "enter")
-            await pilot.pause()
-            self.assertEqual([str(updates.get_row_at(i)[2]) for i in range(updates.row_count)],
-                             ["KB2", "KB1"])  # KB2 carries the file of KB1
-            self.assertIn("2 of 4", pane.border_title)
-            self.assertIn('with "0x2"', pane.border_title)
-            self.assertEqual(self.offsets(app)[-1], ["Plain", "0x2", "pdb"])
             box = app.query_one("#filter")
-            box.value = "plain 0x8"  # 0x8 is the value of another name
+            await pilot.press("down", "down")  # KB1
+            await pilot.press("f", *"640", "enter")
             await pilot.pause()
-            self.assertEqual(updates.row_count, 0)
+            self.assertEqual(self.kbs(app), ["KB2", "KB1"])  # KB2 carries the file of KB1
+            self.assertIn('2 of 4  with "640"', self.title(app, "#updates-pane"))
+            self.assertEqual(updates.cursor_row, 1)  # still on KB1
+            self.assertIn("KB1", self.title(app, "#offsets-pane"))
+            self.assertEqual(self.offsets(app)[1:], [["Plain", "0xE2640", "pdb"]])
+            value = app.query_one("#offsets").get_row_at(1)[1]
+            self.assertEqual([value.plain[span.start:span.end] for span in value.spans], ["640"])
+            box.value = "0"  # in the value, and in the version of the file, which is not searched
+            await pilot.pause()
+            head = app.query_one("#offsets").get_row_at(0)[0]
+            self.assertEqual(head.plain, "demo.dll  10.0.19041.500")
+            self.assertNotIn(tui.MATCH, [span.style for span in head.spans])
+            for typed, listed in (("0xE2", ["KB3", "KB2", "KB1"]), ("E264", ["KB2", "KB1"]),
+                                  ("e27", ["KB3"]), ("0x264", []), ("plain 0x8", [])):
+                box.value = typed
+                await pilot.pause()
+                self.assertEqual(self.kbs(app), listed, typed)
             self.assertEqual(" ".join(row[0] for row in self.offsets(app)),
-                             'No update has an offset matching "plain 0x8".')
+                             'No update has an offset matching "plain 0x8". '
+                             "What is tracked is listed in offsets.toml.")
+            app.query_one("#search").value = "kb"
+            await pilot.pause()
+            self.assertEqual(" ".join(row[0] for row in self.offsets(app)),
+                             'No update has an offset matching "plain 0x8" among those the search keeps.')
             box.value = ""
             await pilot.pause()
-            self.assertEqual(updates.row_count, 4)
+            self.assertEqual(updates.row_count, 3)  # what the search keeps
+
+    async def test_the_filter_works_on_the_offsets_before_and_without_the_list_of_updates(self):
+        def unreadable(*_):
+            raise OSError("disk [/] gone")
+            yield
+
+        with unittest.mock.patch.object(tui.browse, "lookup", unreadable):
+            async with self.opened() as (app, pilot):
+                self.assertEqual(app.told, ("The filter cannot limit the list of updates: "
+                                            "disk [/] gone", "error"))
+                await pilot.press("f", *"member", "enter", "down", "down", "down")  # the media
+                await pilot.pause()
+                self.assertEqual(self.kbs(app), ["KB3", "KB2", "KB1", "BASE"])
+                self.assertEqual(self.title(app, "#updates-pane"), " Updates  4 ")
+                self.assertEqual(" ".join(row[0] for row in self.offsets(app)),
+                                 'Nothing matches "member" in this update.')
+                await pilot.press("up")
+                await pilot.pause()
+                self.assertEqual(self.offsets(app)[-1][0], "_S.Member")
 
     async def test_a_click_or_enter_copies_the_value_and_says_what_happened(self):
         async with self.opened() as (app, pilot):

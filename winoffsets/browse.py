@@ -7,6 +7,7 @@ import io
 import json
 import shlex
 import shutil
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -181,53 +182,82 @@ def details(cfg: Config, db: DB, update: Update) -> list[ModuleView]:
     return views
 
 
-def split_filter(text: str) -> tuple[list[str], list[int]]:
-    """An offsets filter: its words (names, modules) and its values, written 0x..."""
-    words: list[str] = []
-    values: list[int] = []
-    for term in text.lower().split():
-        if not term.startswith("0x"):
-            words.append(term)
-            continue
-        try:
-            values.append(int(term, 16))
-        except ValueError:
-            if term != "0x":  # "0x" alone is a value being typed
-                words.append(term)
-    return words, values
+# The offsets filter. What is typed is cut at the spaces, and an offset is kept
+# when every part is found in its module, its name or its value: "tok", "lsasrv",
+# "640" and "0xE2" are all enough. The same rule says which updates are listed.
 
 
-def keeps(module: str, offset, words: list[str], values: list[int]) -> bool:
-    """Every word is in the module or the name, and the value is one of those asked for."""
-    where = f"{module} {offset['name']}".lower()
-    return all(w in where for w in words) and (not values or offset["value"] in values)
+def filter_terms(text: str) -> list[str]:
+    """The parts of an offsets filter, in lower case."""
+    return text.lower().split()
 
 
-def files_of(cfg: Config, db: DB, updates: list[Update]) -> dict[int, frozenset[str]]:
-    """The files in effect at each update, carried ones included, by update id."""
+def listed(module: str, name: str, value: int) -> str:
+    """An offset as the filter reads it: module, name and value as shown, in lower case."""
+    return f"{module} {name} 0x{value:X}".lower()
+
+
+def kept(view: ModuleView, terms: list[str]) -> list | None:
+    """The offsets of a file that the filter keeps; None when the file is not shown at all."""
+    rows = [o for o in view.offsets
+            if all(t in listed(view.module, o["name"], o["value"]) for t in terms)]
+    # A file without values is still shown when the filter is its name: it says why.
+    if terms and not rows and not all(t in view.module.lower() for t in terms):
+        return None
+    return rows
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """What tells the updates a filter keeps from the others, read once for the whole list."""
+    files: dict[int, frozenset[str]]  # update id -> its files, carried ones included
+    bare: dict[int, frozenset[str]]   # update id -> the modules it has no value for
+    lines: dict[str, set[str]]        # an offset as the filter reads it -> the files with it
+
+
+def lookup(cfg: Config, db: DB, updates: list[Update]) -> Iterator[Lookup | None]:
+    """Read every tracked value and the files of every update, a little at a time.
+
+    Gives None after each part read and the Lookup at the end. It is over a
+    second of work for 1,400 updates: the TUI takes it in steps between two
+    keys, so that the screen never waits for it.
+    """
     modules = list(cfg.modules)
-    found = {}
+    lines: dict[str, set[str]] = {}
+    valued: dict[str, str] = {}  # one string per file, however many lines name it
+    rows = db.conn.execute(
+        "SELECT b.module, o.name, o.value, o.sha256 FROM offsets o "
+        "JOIN binaries b ON b.sha256 = o.sha256 "
+        f"WHERE b.module IN ({','.join('?' * len(modules))})", modules,
+    )
+    while part := rows.fetchmany(2000):
+        for module, name, value, sha256 in part:
+            lines.setdefault(listed(module, name, value), set()).add(
+                valued.setdefault(sha256, sha256))
+        yield None
+    files, bare = {}, {}
     for update in updates:
         row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
-        found[update.id] = frozenset(b["sha256"] for b, _ in db.files_for(row, modules).values())
-    return found
+        own = {module: binary["sha256"] for module, (binary, _) in db.files_for(row, modules).items()}
+        files[update.id] = frozenset(own.values())
+        bare[update.id] = frozenset(m for m in modules if own.get(m) not in valued)
+        yield None
+    yield Lookup(files, bare, lines)
 
 
-def files_with(cfg: Config, db: DB, words: list[str], values: list[int]) -> set[str]:
-    """The tracked files that hold an offset the filter keeps."""
-    usable = [v for v in values if v < 1 << 63]  # more does not fit a stored value
-    if values and not usable:
-        return set()
-    sql = ("SELECT DISTINCT o.sha256 FROM offsets o JOIN binaries b ON b.sha256 = o.sha256 "
-           f"WHERE b.module IN ({','.join('?' * len(cfg.modules))})")
-    args: list = list(cfg.modules)
-    if usable:
-        sql += f" AND o.value IN ({','.join('?' * len(usable))})"
-        args += usable
-    for word in words:
-        sql += " AND instr(lower(b.module || ' ' || o.name), ?) > 0"
-        args.append(word)
-    return {row[0] for row in db.conn.execute(sql, args)}
+def updates_with(found: Lookup, updates: list[Update], terms: list[str]) -> list[Update]:
+    """The updates in which the filter keeps something, as kept() does for each file."""
+    if not terms:
+        return list(updates)
+    hit: set[str] = set()
+    for line, files in found.lines.items():
+        if all(t in line for t in terms):
+            hit |= files
+    return [
+        u for u in updates
+        if not hit.isdisjoint(found.files[u.id])
+        or any(all(t in module for t in terms) for module in found.bare[u.id])
+    ]
 
 
 def builds(cfg: Config, update: Update) -> list[str]:
