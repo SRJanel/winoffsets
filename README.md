@@ -32,7 +32,7 @@ $ winoffsets                               # the TUI: search and browse (below)
 $ winoffsets update                        # fetch the updates released since
 ```
 
-![The winoffsets TUI: updates of Server 2022 on top, offsets of the selected one below](docs/tui.svg)
+![The winoffsets TUI: the updates of Server 2022 on top; below, the offsets of the selected one whose name contains "logon"](docs/tui.svg)
 
 [Install](#install) |
 [What is tracked right now](#what-is-tracked-right-now) |
@@ -117,10 +117,22 @@ What the output tells you besides the values:
 If the name or the module you ask for is not tracked, it says so and exits
 with status 1.
 
-The TUI: type to search (a build, a KB, `server 2022`, a date such as
-`2025-06`), arrows to move. `/` goes back to the search box, `r` resolves the
-selected update, `e` exports it as JSON, `p` and `P` download its binaries
-(`P` with the PDBs), `U` updates everything, `q` quits.
+The TUI has the updates on top and the offsets of the selected one below
+(side by side from about 175 columns). `/` searches the updates by build, KB,
+Windows version (`server 2022`) or date (`2025-06`). `f` filters the offsets
+by name or module. The filter stays while you move through the updates, so
+one offset can be followed from build to build. In a box, Enter goes back to
+the list and Escape empties the box.
+
+In the list: arrows to move, `r` resolves the selected update, `e` exports it
+as JSON, `p` and `P` download its binaries (`P` with the PDBs), `U` updates
+everything, `q` quits. Tab goes to the next part of the screen, and the
+offsets scroll with the arrows once they have the focus.
+
+Values are green when read from the PDB and amber when a byte pattern located
+them. A file without values says why, in red, or in amber when pressing `r`
+would get them. These are the colours of the default theme; `ctrl+p` has
+others.
 
 The other commands:
 

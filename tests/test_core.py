@@ -251,26 +251,108 @@ class CommandLineTests(Fixture):
 
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
-    async def layout(self, width):
-        self.db.save_result("c" * 64, "ok", None, self.cfg.modules["demo.dll"].digest, None,
-                            [("Plain", "symbol", 3, None, "pdb")])
+    @contextlib.asynccontextmanager
+    async def opened(self, width=100):
+        digest = self.cfg.modules["demo.dll"].digest
+        for sha, value in (("b", 2), ("c", 3)):  # the release media ("a") stays unresolved
+            self.db.save_result(sha * 64, "ok", None, digest, None,
+                                [("Plain", "symbol", value, None, "pdb"),
+                                 ("_S.Member", "field", 8, None, "scan")])
         app = tui.Tui(self.cfg, self.db)
         async with app.run_test(size=(width, 30)) as pilot:
             await pilot.pause()
-            table = app.query_one("#offsets")
-            return (app.query_one("#panes").has_class("stacked"),
-                    [str(c.label) for c in table.columns.values()], table.row_count)
+            yield app, pilot
+
+    @staticmethod
+    def offsets(app):
+        table = app.query_one("#offsets")
+        return [[str(cell).strip() for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
     async def test_lists_are_stacked_on_a_narrow_terminal(self):
-        stacked, columns, rows = await self.layout(100)
-        self.assertTrue(stacked)
-        self.assertEqual(columns, ["Offset", "Value", "Source"])
-        self.assertEqual(rows, 2)  # the module line and its one offset
+        async with self.opened(100) as (app, _):
+            self.assertTrue(app.query_one("#panes").has_class("stacked"))
+            self.assertEqual([str(c.label) for c in app.query_one("#offsets").columns.values()],
+                             ["Offset", "Value", "Source"])
+            self.assertEqual(self.offsets(app), [["demo.dll  10.0.19041.900", "", ""],
+                                                 ["Plain", "0x3", "pdb"],
+                                                 ["_S.Member", "0x8", "pattern"]])
 
     async def test_lists_are_side_by_side_on_a_wide_terminal(self):
-        stacked, _, rows = await self.layout(200)
-        self.assertFalse(stacked)
-        self.assertEqual(rows, 2)
+        async with self.opened(200) as (app, _):
+            self.assertFalse(app.query_one("#panes").has_class("stacked"))
+            self.assertEqual(len(self.offsets(app)), 3)
+
+    async def test_a_build_typed_in_the_search_is_the_one_listed(self):
+        async with self.opened() as (app, pilot):
+            await pilot.press("/", *"19045.900")
+            await pilot.pause()
+            self.assertEqual(str(app.query_one("#updates").get_row_at(0)[0]), "19045.900")
+            self.assertIn("19045.900  KB3", app.query_one("#offsets-pane").border_title)
+            self.assertEqual(str(app.query_one("#same").render()),
+                             "Same update and files: 19041.900 (file versions say 19041)")
+
+    async def test_the_filter_stays_from_one_update_to_the_next(self):
+        async with self.opened() as (app, pilot):
+            await pilot.press("f", *"member", "enter")
+            await pilot.pause()
+            self.assertEqual([row[0] for row in self.offsets(app)],
+                             ["demo.dll  10.0.19041.900", "_S.Member"])
+            self.assertIn("1 of 2 values", app.query_one("#offsets-pane").border_title)
+            await pilot.press("down")  # KB2, which carries the file of KB1
+            await pilot.pause()
+            names = [row[0] for row in self.offsets(app)]
+            self.assertEqual((names[0], names[-1]), ("demo.dll  10.0.19041.500", "_S.Member"))
+            self.assertNotIn("Plain", names)
+
+    async def test_list_keys_are_letters_in_a_box_and_escape_empties_it(self):
+        async with self.opened() as (app, pilot):
+            self.assertTrue(app.check_action("resolve", ()))
+            await pilot.press("/", "r", "e")
+            await pilot.pause()
+            box = app.query_one("#search")
+            self.assertEqual((box.value, app.focused), ("re", box))
+            self.assertFalse(app.check_action("resolve", ()))  # the footer does not offer it here
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual((box.value, app.focused), ("", box))
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual(app.focused.id, "updates")
+
+    async def test_inks_tell_a_pattern_and_an_unresolved_file_from_a_pdb_value(self):
+        async with self.opened() as (app, pilot):
+            table = app.query_one("#offsets")
+            self.assertEqual(table.get_row_at(1)[1].style, app.ink["value"])
+            self.assertEqual(table.get_row_at(2)[1].style, app.ink["warn"])
+            app.query_one("#search").value = "base"
+            await pilot.pause()
+            note = table.get_row_at(1)[0]
+            self.assertEqual(note.plain.strip(), "not resolved yet (press r)")
+            self.assertEqual(note.style.color, app.ink["warn"].color)
+
+    async def test_the_bottom_line_reports_a_result_then_an_error_as_written(self):
+        async with self.opened() as (app, pilot):
+            line = app.query_one("#status")
+            with unittest.mock.patch.object(tui.sync, "some", return_value=([], {"demo.dll": 1})):
+                await pilot.press("r")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+            self.assertEqual(app.told, ("19041.900: 1 binaries resolved", "ok"))
+            self.assertTrue(line.has_class("ok"))
+            with unittest.mock.patch.object(tui.sync, "some", side_effect=OSError("cannot read cache/[/]x")):
+                await pilot.press("r")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+            self.assertTrue(line.has_class("error"))
+            self.assertEqual(str(line.render()), "Resolve failed: cannot read cache/[/]x")  # not markup
+
+    async def test_another_theme_recolours_the_values(self):
+        async with self.opened() as (app, pilot):
+            before = app.ink["value"]
+            app.theme = "textual-light"
+            await pilot.pause()
+            self.assertNotEqual(app.ink["value"], before)
+            self.assertEqual(app.query_one("#offsets").get_row_at(1)[1].style, app.ink["value"])
 
 
 class PackageTests(unittest.TestCase):

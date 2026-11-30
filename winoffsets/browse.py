@@ -108,8 +108,8 @@ def _merge_rereleases(db: DB, updates: list[Update]) -> list[Update]:
     return merged
 
 
-def stats(cfg: Config, db: DB) -> str:
-    """One-line summary of what the database holds."""
+def stats(cfg: Config, db: DB, brief: bool = False) -> str:
+    """One-line summary of what the database holds; brief fits a status line."""
     one = lambda sql: db.conn.execute(sql).fetchone()  # noqa: E731
     builds, kbs, lines, first, last = one(
         "SELECT COUNT(DISTINCT line || '.' || ubr), COUNT(DISTINCT kb), COUNT(DISTINCT line), "
@@ -124,25 +124,35 @@ def stats(cfg: Config, db: DB) -> str:
         f"WHERE b.module IN ({tracked})"
     )[0]
     wanted = sum(len(m.symbols) + len(m.fields) for m in cfg.modules.values())
-    return (
-        f"{builds:,} builds (UBRs) | {kbs:,} KBs | {lines} Windows families, "
-        f"{len(cfg.editions)} versions | {(first or '?')[:7]} to {(last or '?')[:7]} | "
-        f"{len(cfg.modules)} modules, {wanted} offsets tracked | "
-        f"{resolved:,}/{binaries:,} binaries resolved | {values:,} values"
-    )
+    parts = [
+        f"{builds:,} builds (UBRs)", f"{kbs:,} KBs",
+        f"{lines} Windows families, {len(cfg.editions)} versions",
+        f"{(first or '?')[:7]} to {(last or '?')[:7]}",
+        f"{len(cfg.modules)} modules, {wanted} offsets tracked",
+        f"{resolved:,}/{binaries:,} binaries resolved", f"{values:,} values",
+    ]
+    if brief:
+        parts[0:3] = [f"{builds:,} builds"]
+    return " | ".join(parts)
+
+
+def terms(updates: list[Update], text: str) -> list[str]:
+    """The terms a search text stands for; quotes keep words together."""
+    try:
+        found = shlex.split(text.lower())
+    except ValueError:  # unbalanced quote while typing
+        found = text.lower().replace('"', " ").split()
+    # An edition typed in full ("server 2022") is one term, not two.
+    joined = " ".join(found)
+    if len(found) > 1 and any(joined in u.haystack for u in updates):
+        found = [joined]
+    return found
 
 
 def search(updates: list[Update], text: str) -> list[Update]:
-    """Every term must appear (KB, build.UBR, edition, date...); quotes keep words together."""
-    try:
-        terms = shlex.split(text.lower())
-    except ValueError:  # unbalanced quote while typing
-        terms = text.lower().replace('"', " ").split()
-    # An edition typed in full ("server 2022") is one term, not two.
-    joined = " ".join(terms)
-    if len(terms) > 1 and any(joined in u.haystack for u in updates):
-        terms = [joined]
-    return [u for u in updates if all(t in u.haystack for t in terms)]
+    """Every term must appear (KB, build.UBR, edition, date...)."""
+    wanted = terms(updates, text)
+    return [u for u in updates if all(t in u.haystack for t in wanted)]
 
 
 def details(cfg: Config, db: DB, update: Update) -> list[ModuleView]:
