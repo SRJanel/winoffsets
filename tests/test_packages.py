@@ -1,49 +1,19 @@
-"""Offline tests for the update-package and media paths."""
+"""Offline tests for reading the update packages: delta headers, package indexes, release pages."""
 
+import hashlib
+import os
+import tempfile
 import unittest
+import unittest.mock
+from pathlib import Path
 
+import builders
+from builders import pa30 as _pa30
 from winoffsets import catalog, delta, media, msu
 
 
-class _BitWriter:
-    """Inverse of delta._Bits, to build headers for the tests."""
-
-    def __init__(self):
-        self.bits = [0, 0, 0]  # three padding bits
-
-    def raw(self, value, count):
-        self.bits += [(value >> i) & 1 for i in range(count)]
-
-    def number(self, value):
-        nibbles = max(1, (value.bit_length() + 3) // 4)
-        self.bits += [0] * (nibbles - 1) + [1]
-        self.raw(value, nibbles * 4)
-
-    def buffer(self, data):
-        self.number(len(data))
-        self.bits += [0] * (-len(self.bits) % 8)
-        for byte in data:
-            self.raw(byte, 8)
-
-    def bytes(self):
-        bits = self.bits + [0] * (-len(self.bits) % 8)
-        return bytes(
-            sum(bit << i for i, bit in enumerate(bits[n : n + 8])) for n in range(0, len(bits), 8)
-        )
-
-
-def _pa30(timestamp, target_size, digest=b"\x11" * 16):
-    pre = _BitWriter()
-    pre.raw(0x180000000, 64)
-    pre.raw(0, 32)
-    pre.raw(timestamp, 32)
-    pre.raw(0, 32)
-    head = _BitWriter()
-    for value in (0xF, 1, 0, target_size, 0x8003):
-        head.number(value)
-    head.buffer(digest)
-    head.buffer(pre.bytes())
-    return b"PA30" + b"\0" * 8 + head.bytes() + b"\0" * 16
+def setUpModule():
+    builders.offline()
 
 
 class DeltaTests(unittest.TestCase):
@@ -65,6 +35,65 @@ class DeltaTests(unittest.TestCase):
     def test_other_data_is_rejected(self):
         self.assertIsNone(delta.target_of(b"MZ" + b"\0" * 64))
         self.assertIsNone(delta.target_of(b"PA30"))
+        self.assertIsNone(delta.produces(b"PA31", b"anything"))
+
+    def test_the_newer_form_of_delta_is_read_the_same_way(self):
+        data = b"shipped file"
+        patch = builders.pa31(0xD23298DE, len(data), hashlib.md5(data).digest())
+        self.assertEqual(delta.target_of(patch), (0xD23298DE, len(data)))
+        self.assertEqual(delta.target_of(b"\xAA" * 4 + patch), (0xD23298DE, len(data)))
+        self.assertTrue(delta.produces(patch, data))
+        self.assertFalse(delta.produces(patch, b"look-alike!!"))
+        # A delta for something that is not an executable image names no timestamp.
+        self.assertIsNone(delta.target_of(builders.pa31(0xD23298DE, 12, file_types=0x10F)))
+
+    def test_a_hash_in_an_algorithm_that_is_not_known_proves_nothing(self):
+        self.assertIsNone(delta.produces(_pa30(1, 12, b"\x11" * 16, algorithm=0x1234), b"shipped file"))
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in program is a shell script")
+class DeltaProgramTests(unittest.TestCase):
+    """Files compressed as a delta against nothing are undone by an external program."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name) / "work"
+
+    def program(self, writes: str) -> None:
+        """Stand in for ms-delta: it notes its arguments and writes *writes* as the result."""
+        script = Path(self.tmp.name) / "ms-delta"
+        script.write_text(
+            '#!/bin/sh\necho "$*" > "$(dirname "$0")/called"\n'
+            'while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done\n'
+            f"printf '%s' '{writes}' > \"$out\"\n")
+        script.chmod(0o755)
+        patch = unittest.mock.patch.object(msu, "_ms_delta", return_value=str(script))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def called(self) -> str:
+        return (Path(self.tmp.name) / "called").read_text()
+
+    def test_what_it_gives_is_kept_only_with_the_hash_the_package_announces(self):
+        self.program("MZ the file")
+        right = hashlib.sha256(b"MZ the file").hexdigest()
+        self.assertEqual(msu.unwrap(b"PA30 wrapped", right, self.work), b"MZ the file")
+        self.assertIn("apply --format pa30 --delta", self.called())
+        self.assertEqual(msu.unwrap(b"PA30 wrapped", "00" * 32, self.work), msu.UNREADABLE)
+        self.assertEqual(list(self.work.iterdir()), [])  # neither the delta nor the result is left
+
+    def test_a_whole_file_is_expanded_with_or_without_a_checksum_in_front(self):
+        self.program("MZ the file")
+        self.assertEqual(msu.expand(b"PA31 delta against nothing", self.work), b"MZ the file")
+        self.assertIn("apply --format pa31 --delta", self.called())
+        self.assertEqual(msu.expand(b"\xAA" * 4 + b"PA30 the same", self.work), b"MZ the file")
+        self.assertIn("apply --format pa30 --delta", self.called())
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_a_result_that_is_not_a_file_is_refused(self):
+        self.program("not an executable")
+        self.assertEqual(msu.expand(b"PA30 delta", self.work), msu.UNREADABLE)
 
 
 class PackageTests(unittest.TestCase):

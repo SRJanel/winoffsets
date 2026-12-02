@@ -1,0 +1,761 @@
+"""Offline tests for where the list of updates and files comes from: the Winbindex
+index, the Update Catalog, the update packages and the installation media.
+
+The network is a stand-in (builders.Web). The archives are real ones, made and
+read by 7z; the tests that need one are skipped when 7z is not installed.
+"""
+
+import gzip
+import hashlib
+import json
+import shutil
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+
+import requests
+
+import builders
+from winoffsets import browse, catalog, index, media, msu, resolve, symsrv, sync
+from winoffsets.config import load
+from winoffsets.db import DB
+from winoffsets.pe import PE
+from winoffsets.symsrv import Store
+
+HAVE_7Z = shutil.which("7z") is not None
+
+CONFIG = """
+[[editions]]
+label = "server-2022"
+name = "Windows Server 2022"
+build = 20348
+catalog_title = "server operating system"
+media = "iso/media.bin"
+
+[modules."demo.dll"]
+symbols = ["Plain"]
+
+[modules."other.sys"]
+symbols = ["Plain"]
+"""
+
+# The same binaries serve a client and a server version: Windows 11 24H2 and Server 2025.
+SHARED = CONFIG + """
+[[editions]]
+label = "11-24H2"
+name = "Windows 11 24H2"
+build = 26100
+
+[[editions]]
+label = "server-2025"
+name = "Windows Server 2025"
+build = 26100
+catalog_title = "server operating system"
+"""
+
+
+def setUpModule():
+    builders.offline()
+
+
+class Server(unittest.TestCase):
+    """A Windows Server version whose updates are read from packages."""
+
+    CONFIG = CONFIG
+    STAMP = 0x61000000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        (root / "offsets.toml").write_text(self.CONFIG)
+        self.cfg = load(root / "offsets.toml")
+        self.db = DB(self.cfg.db_path)
+        self.addCleanup(self.db.close)
+        self.web = builders.Web()  # every session made from here on is this one
+        patch = unittest.mock.patch.object(requests, "Session", return_value=self.web)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.store = Store(self.cfg.cache_dir, 1)
+
+    def image(self, version: str | None = "10.0.20348.230", stamp: int = STAMP) -> bytes:
+        return builders.pe(timestamp=stamp, image_size=0x9000, version=version)
+
+    def serve(self, image: bytes, module: str = "demo.dll") -> str:
+        """Put *image* on the stand-in symbol server; gives its SHA-256."""
+        pe = PE(image)
+        key = f"{pe.timestamp:08X}{pe.image_size:x}"
+        self.web.pages[f"{symsrv.SERVER}/{module}/{key}/{module}"] = image
+        return hashlib.sha256(image).hexdigest()
+
+    def files_of(self, update_id: int) -> dict:
+        return {r["module"]: r for r in self.db.conn.execute(
+            "SELECT b.*, f.exact, f.shipped_version FROM update_files f "
+            "JOIN binaries b ON b.sha256 = f.sha256 WHERE f.update_id = ?", (update_id,))}
+
+    def read_modules(self, update_id: int) -> set[str]:
+        return {r[0] for r in self.db.conn.execute(
+            "SELECT module FROM package_scans WHERE update_id = ?", (update_id,))}
+
+
+class RegisterTests(Server):
+    """One file found in a package: which file it is, and how sure that is."""
+
+    def setUp(self):
+        super().setUp()
+        self.update = self.db.upsert_update(20348, 261, "KB5006699", "server-2022", "2021-10-12")
+        self.hints: dict[str, int] = {}
+
+    def register(self, payload: bytes, version: str = "10.0.20348.261", update: int | None = None):
+        outcome = catalog._register(self.db, self.store, update or self.update, "demo.dll",
+                                    version, payload, self.hints)
+        self.db.conn.commit()
+        return outcome
+
+    def recorded(self):
+        return self.files_of(self.update).get("demo.dll")
+
+    def test_a_whole_file_that_the_server_has_too_is_proven(self):
+        image = self.image("10.0.20348.261")
+        sha = self.serve(image)
+        self.assertEqual(self.register(image), "ok")
+        row = self.recorded()
+        self.assertEqual((row["sha256"], row["version"], row["timestamp"], row["image_size"],
+                          row["file_size"], row["verified"], row["exact"], row["shipped_version"]),
+                         (sha, "10.0.20348.261", self.STAMP, 0x9000, len(image), 1, 1,
+                          "10.0.20348.261"))
+
+    def test_a_twin_on_the_server_takes_the_version_the_package_names(self):
+        sha = self.serve(self.image("10.0.20348.288"))  # same key, stamped with a later version
+        self.assertEqual(self.register(self.image("10.0.20348.261")), "ok")
+        row = self.recorded()
+        self.assertEqual((row["sha256"], row["version"], row["verified"], row["exact"]),
+                         (sha, "10.0.20348.261", 0, 0))
+
+    def test_an_older_stamp_is_an_unchanged_file_and_keeps_its_own_version(self):
+        image = self.image("10.0.20348.230")
+        self.serve(image)
+        self.register(image, "10.0.20348.261")  # the component was rebuilt, not the file
+        row = self.recorded()
+        self.assertEqual((row["version"], row["verified"], row["exact"], row["shipped_version"]),
+                         ("10.0.20348.230", 1, 1, "10.0.20348.261"))
+
+    def test_the_earliest_version_known_for_a_file_is_kept(self):
+        self.serve(self.image("10.0.20348.288"))
+        self.register(self.image("10.0.20348.261"), "10.0.20348.261")
+        later = self.db.upsert_update(20348, 320, "KB5007205", "server-2022", "2021-11-09")
+        self.register(self.image("10.0.20348.320"), "10.0.20348.320", later)
+        self.assertEqual(self.recorded()["version"], "10.0.20348.261")
+        self.assertEqual(self.files_of(later)["demo.dll"]["shipped_version"], "10.0.20348.320")
+
+    def test_a_delta_is_identified_by_its_header_and_proven_by_the_hash_it_carries(self):
+        image = self.image("10.0.20348.261")
+        sha = self.serve(image)
+        patch = builders.pa30(self.STAMP, len(image), hashlib.md5(image).digest())
+        self.assertEqual(self.register(patch), "ok")
+        row = self.recorded()
+        self.assertEqual((row["sha256"], row["verified"], row["exact"]), (sha, 1, 1))
+        # The gap between the size on disk and the size in memory is where the next search starts.
+        self.assertEqual(self.hints, {"demo.dll": 0x9000 - 0x1000})
+        self.assertIn(("HEAD", f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"),
+                      self.web.asked)
+
+    def test_a_delta_that_produces_another_file_than_the_server_has_is_flagged(self):
+        image = self.image("10.0.20348.261")
+        self.serve(self.image("10.0.20348.288"))
+        self.register(builders.pa30(self.STAMP, len(image), hashlib.md5(image).digest()))
+        row = self.recorded()
+        self.assertEqual((row["verified"], row["exact"]), (0, 0))
+
+    def test_a_delta_without_a_known_hash_proves_nothing(self):
+        image = self.image("10.0.20348.261")
+        self.serve(image)
+        self.register(builders.pa30(self.STAMP, len(image), b"\x11" * 16, algorithm=0x1234))
+        row = self.recorded()
+        self.assertEqual((row["verified"], row["exact"]), (1, None))  # same version: taken as it
+
+    def test_a_file_in_a_form_that_could_not_be_read_is_recorded_as_such(self):
+        self.assertEqual(self.register(msu.UNREADABLE), "could not be read from the package")
+        row = self.recorded()
+        self.assertEqual((row["sha256"], row["timestamp"], row["shipped_version"]),
+                         ("unreadable:demo.dll:10.0.20348.261", None, "10.0.20348.261"))
+
+    def test_a_delta_whose_file_the_server_does_not_have_is_recorded_as_such(self):
+        self.assertEqual(self.register(builders.pa30(self.STAMP, 0x800)),
+                         "not on the symbol server")
+        row = self.recorded()
+        self.assertEqual((row["sha256"], row["timestamp"], row["image_size"], row["file_size"]),
+                         (f"unlocated:demo.dll:{self.STAMP:08x}:{0x800}", self.STAMP, None, 0x800))
+
+
+class Catalog(Server):
+    """The updates of a Server version: listed from a page, each read from its package."""
+
+    HISTORY = ("<table><tr><td>2021-09-14</td><td>20348.230</td><td>KB5005575</td></tr>"
+               "<tr><td>2021-10-12</td><td>20348.288</td><td>KB5006699</td></tr>"
+               "<tr><td>2024-10-08</td><td>26100.2033</td><td>KB5044284</td></tr>"
+               "<tr><td>2024-11-12</td><td>26100.2314</td><td>KB5046617</td></tr></table>")
+
+    def setUp(self):
+        super().setUp()
+        self.web.pages[catalog.HISTORY_URL] = self.HISTORY
+        self.packages: dict[str, object] = {}  # KB -> {module: (version, payload)}, or an error
+        self.read: list[tuple[str, set[str]]] = []  # the packages read, and for which modules
+
+        def download(url, dest, session):
+            dest.write_bytes(b"package")
+
+        def module_files(package, work, modules):
+            self.read.append((package.stem, set(modules)))
+            found = self.packages.get(package.stem, {})
+            if isinstance(found, Exception):
+                raise found
+            return found
+
+        for target, name, stand_in in (
+            (catalog, "package_url", lambda kb, words, session: f"https://download.test/{kb}.msu"),
+            (catalog, "download", download), (msu, "module_files", module_files),
+        ):
+            patch = unittest.mock.patch.object(target, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def sync(self, **more) -> list[str]:
+        said: list[str] = []
+        catalog.sync(self.cfg, self.db, log=said.append, **more)
+        return said
+
+    def update(self, kb: str):
+        return next(u for u in self.db.updates() if u["kb"] == kb)
+
+
+
+class CatalogSyncTests(Catalog):
+    def test_each_update_is_read_once_and_what_it_ships_is_recorded(self):
+        image = self.image()
+        sha = self.serve(image)
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image)}}
+        self.assertEqual(self.sync(), [
+            "  Windows Server 2022: 2 updates listed",
+            "  Windows Server 2022: 2 to read from packages",
+            "  KB5005575 .230: 1 of 2 modules",
+            "  KB5006699 .288: 0 of 2 modules",
+        ])
+        first = self.update("KB5005575")
+        self.assertEqual((first["line"], first["ubr"], first["label"], first["released"]),
+                         (20348, 230, "server-2022", "2021-09-14"))
+        self.assertEqual(self.files_of(first["id"])["demo.dll"]["sha256"], sha)
+        self.assertEqual(self.files_of(self.update("KB5006699")["id"]), {})
+        self.assertEqual(self.read_modules(first["id"]), {"demo.dll", "other.sys"})
+        self.assertFalse((self.cfg.cache_dir / ".packages").exists())  # the package is deleted
+        self.read.clear()
+        self.assertEqual(self.sync()[2:], [])  # everything was read: no package is fetched again
+        self.assertEqual(self.read, [])
+
+    def test_a_module_added_later_is_looked_for_in_the_packages_already_read(self):
+        self.sync()
+        self.read.clear()
+        self.db.conn.execute("DELETE FROM package_scans WHERE module = 'other.sys'")
+        self.sync()
+        self.assertEqual(self.read, [("KB5005575", {"other.sys"}), ("KB5006699", {"other.sys"})])
+
+    def test_only_the_updates_asked_for(self):
+        self.sync(only={20348: {"KB5006699"}})
+        self.assertEqual([kb for kb, _ in self.read], ["KB5006699"])
+        self.read.clear()
+        self.assertEqual(self.sync(only={19041: {"KB5006699"}}), [])  # another Windows version
+        self.assertEqual(self.read, [])
+
+    def test_a_package_that_cannot_be_read_is_reported_and_read_again_next_time(self):
+        self.packages = {"KB5005575": OSError("7z could not extract KB5005575.msu")}
+        said = self.sync()
+        self.assertIn("  KB5005575: OSError: 7z could not extract KB5005575.msu", said)
+        self.assertIn("  KB5006699 .288: 0 of 2 modules", said)  # the others go on
+        self.assertEqual(self.read_modules(self.update("KB5005575")["id"]), set())
+        self.read.clear()
+        self.sync()
+        self.assertEqual([kb for kb, _ in self.read], ["KB5005575"])
+
+    def test_a_file_that_could_not_be_identified_is_named_on_the_line_of_its_update(self):
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", msu.UNREADABLE)}}
+        self.assertIn("  KB5005575 .230: 1 of 2 modules (demo.dll could not be read from the package)",
+                      self.sync())
+
+    def test_a_symbol_server_that_does_not_answer_leaves_the_package_to_be_read_again(self):
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230",
+                                                    builders.pa30(self.STAMP, 0x800))}}
+        self.web.otherwise = requests.ConnectionError("down")
+        self.web.pages[catalog.HISTORY_URL] = self.HISTORY
+        with unittest.mock.patch.object(symsrv.time, "sleep"):
+            said = self.sync()
+        self.assertIn("  KB5005575: demo.dll: symbol server did not answer", said)
+        self.assertEqual([u["kb"] for u in self.db.updates()], ["KB5006699"])  # nothing kept of it
+        self.read.clear()
+        self.web.otherwise = builders.Reply(status=404)
+        self.sync()
+        self.assertEqual([kb for kb, _ in self.read], ["KB5005575"])
+        self.assertEqual(self.files_of(self.update("KB5005575")["id"])["demo.dll"]["sha256"],
+                         f"unlocated:demo.dll:{self.STAMP:08x}:{0x800}")
+
+    def test_a_history_page_that_cannot_be_fetched_is_reported(self):
+        self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
+        self.assertEqual(self.sync(), ["  Windows Server 2022: no route to host"])
+
+
+class SharedLineTests(Catalog):
+    CONFIG = SHARED
+
+    def test_updates_the_index_already_lists_are_not_read_from_packages(self):
+        # KB5044284 came with the index of the client version, files included.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", "11-24H2", "2024-10-08"),
+                     "demo.dll", "a" * 64)
+        said = self.sync(only={26100: {"KB5044284", "KB5046617"}})
+        self.assertEqual(said[:2], ["  Windows Server 2025: 2 updates listed",
+                                    "  Windows Server 2025: 1 to read from packages"])
+        self.assertEqual([kb for kb, _ in self.read], ["KB5046617"])
+        self.assertEqual(self.update("KB5046617")["label"], "server-2025")
+        # An update of the server alone is named and numbered as such; the other one is shared.
+        mine, shared = browse.search(browse.list_updates(self.cfg, self.db), "26100")
+        self.assertEqual((mine.kb, mine.edition, browse.builds(self.cfg, mine)),
+                         ("KB5046617", "Windows Server 2025", ["26100.2314"]))
+        self.assertEqual((shared.kb, shared.edition), ("KB5044284", "Windows 11 24H2"))
+
+
+class OwnHistoryPageTests(Catalog):
+    """A Server version listed on a support page of its own instead of the common one."""
+
+    CONFIG = CONFIG + """
+[[editions]]
+label = "server-23h2"
+name = "Windows Server 23H2"
+build = 25398
+catalog_title = "server operating system"
+history_url = "https://support.test/server-23h2-history"
+"""
+
+    def test_its_updates_are_taken_from_that_page(self):
+        self.web.pages["https://support.test/server-23h2-history"] = (
+            "<a>May 12, 2026&mdash;KB5087541 (OS Build 25398.2330)</a>")
+        said = self.sync(only={25398: {"KB5087541"}})
+        self.assertEqual(said[0], "  Windows Server 23H2: 1 updates listed")
+        update = self.update("KB5087541")
+        self.assertEqual((update["line"], update["ubr"], update["released"]),
+                         (25398, 2330, "2026-05-12"))
+
+
+class IncompleteTests(Server):
+    """Whether asking for a build should first go and fetch something."""
+
+    def setUp(self):
+        super().setUp()
+        digest = self.cfg.modules["demo.dll"].digest
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.20348.230", 1, 1, 1)
+        self.update = self.db.upsert_update(20348, 230, "KB5005575", "server-2022", "2021-09-14")
+        self.db.link(self.update, "demo.dll", "a" * 64)
+        self.db.save_result("a" * 64, "ok", None, digest, None, [])
+
+    def incomplete(self) -> bool:
+        (update,) = browse.search(browse.list_updates(self.cfg, self.db), "KB5005575")
+        return sync.incomplete(self.cfg, self.db, update)
+
+    def test_a_module_without_a_file_counts_until_it_was_looked_for(self):
+        self.assertTrue(self.incomplete())  # other.sys was never indexed at all
+        self.db.upsert_binary("f" * 64, "other.sys", "10.0.20348.1", 2, 2, 2)
+        self.assertTrue(self.incomplete())  # indexed, but this package was not read for it
+        self.db.conn.execute("INSERT INTO package_scans VALUES (?, 'other.sys')", (self.update,))
+        self.assertFalse(self.incomplete())  # read: the update does not ship it, that is all
+
+    def test_the_release_media_counts_until_it_was_read(self):
+        base = self.db.upsert_update(20348, None, "BASE", "server-2022", None)
+        self.db.upsert_binary("f" * 64, "other.sys", "10.0.20348.1", 2, 2, 2)
+        (rtm,) = browse.search(browse.list_updates(self.cfg, self.db), "rtm")
+        self.assertTrue(sync.incomplete(self.cfg, self.db, rtm))
+        self.db.conn.executemany("INSERT INTO package_scans VALUES (?, ?)",
+                                 [(base, "demo.dll"), (base, "other.sys")])
+        self.assertFalse(sync.incomplete(self.cfg, self.db, rtm))
+
+
+class PackageUrlTests(unittest.TestCase):
+    KB = "KB5006699"
+    ARM, CLIENT, SERVER, DOTNET = (f"{n}{n}{n}{n}{n}{n}{n}{n}-0000-4000-8000-000000000000"
+                                   for n in "abcd")
+    TITLES = {
+        ARM: "2021-10 Cumulative Update for Microsoft server operating system version 21H2 "
+             "for ARM64-based Systems (KB5006699)",
+        CLIENT: "2021-10 Cumulative Update for Windows 10 Version 21H2 for x64-based Systems "
+                "(KB5006699)",
+        SERVER: "2021-10 Cumulative Update for Microsoft server operating system version 21H2 "
+                "for x64-based Systems (KB5006699)",
+        DOTNET: "2021-10 Cumulative Update for .NET Framework 3.5 and 4.8 for Windows 10 "
+                "Version 21H2 for x64 (KB5006699)",
+    }
+    LINKS = ("downloadInformation[0].files[0].url = 'https://catalog.sf.dl.test/c/"
+             "windows10.0-kb5005039-x64_1.msu';\ndownloadInformation[0].files[1].url = "
+             "'https://catalog.sf.dl.test/c/windows10.0-kb5006699-x64_2.msu';")
+
+    def url(self, listed, words=("server operating system",), dialog=LINKS):
+        page = "".join(
+            f'<a id="{i}_link" href="javascript:void(0);" onclick=\'goToDetails("{i}");\' '
+            f'class="contentTextItemSpacerNoBreakLink">\n      {self.TITLES[i]}\n   </a>'
+            for i in listed)
+        self.posted = []
+
+        def answer(url, kwargs):
+            self.posted.append(kwargs["data"]["updateIDs"])
+            return dialog
+
+        self.web = builders.Web({catalog.SEARCH_URL: page, catalog.DOWNLOAD_URL: answer})
+        return catalog.package_url(self.KB, list(words), self.web)
+
+    def test_the_x64_package_whose_title_has_the_words_is_chosen(self):
+        link = self.url([self.ARM, self.CLIENT, self.SERVER, self.DOTNET])
+        self.assertEqual(link, "https://catalog.sf.dl.test/c/windows10.0-kb5006699-x64_2.msu")
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn(self.SERVER, self.posted[0])
+
+    def test_an_update_published_once_under_the_client_name_is_taken(self):
+        self.url([self.DOTNET, self.ARM, self.CLIENT])
+        self.assertIn(self.CLIENT, self.posted[0])
+
+    def test_no_x64_package_and_no_link_are_said(self):
+        with self.assertRaisesRegex(LookupError, "KB5006699: no matching x64 package"):
+            self.url([self.ARM, self.DOTNET])
+        with self.assertRaisesRegex(LookupError, "KB5006699: the Update Catalog returned no download link"):
+            self.url([self.SERVER], dialog="<html>Try again later</html>")
+
+    def test_a_link_for_another_kb_is_used_when_it_is_the_only_one(self):
+        only = "url = 'https://catalog.sf.dl.test/c/windows10.0-kb5005039-x64_1.cab';"
+        self.assertEqual(self.url([self.SERVER], dialog=only),
+                         "https://catalog.sf.dl.test/c/windows10.0-kb5005039-x64_1.cab")
+
+
+class DownloadTests(unittest.TestCase):
+    URL = "https://download.test/KB1.msu"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dest = Path(self.tmp.name) / "KB1.msu"
+        self.ranges: list[str | None] = []
+
+    def web(self, *answers) -> builders.Web:
+        """A server that gives *answers* one after the other, and notes the range asked."""
+        left = list(answers)
+
+        def answer(url, kwargs):
+            self.ranges.append(kwargs["headers"].get("Range"))
+            return left.pop(0)
+
+        return builders.Web({self.URL: answer})
+
+    def test_the_file_replaces_what_an_earlier_run_left(self):
+        self.dest.write_bytes(b"left by a run that was stopped, longer than the package")
+        catalog.download(self.URL, self.dest, self.web(b"package"))
+        self.assertEqual(self.dest.read_bytes(), b"package")
+        self.assertEqual(self.ranges, [None])
+
+    def test_a_dropped_connection_is_resumed_where_it_stopped(self):
+        web = self.web(builders.Cut(b"first "), builders.Reply(b"second", status=206))
+        catalog.download(self.URL, self.dest, web)
+        self.assertEqual(self.dest.read_bytes(), b"first second")
+        self.assertEqual(self.ranges, [None, "bytes=6-"])
+
+    def test_a_server_that_sends_the_whole_file_again_does_not_double_it(self):
+        web = self.web(builders.Cut(b"first "), builders.Reply(b"first second", status=200))
+        catalog.download(self.URL, self.dest, web)
+        self.assertEqual(self.dest.read_bytes(), b"first second")
+
+    def test_it_gives_up_after_the_attempts_allowed(self):
+        web = builders.Web(otherwise=requests.ConnectionError("down"))
+        with self.assertRaises(requests.ConnectionError):
+            catalog.download(self.URL, self.dest, web, attempts=3)
+        self.assertEqual(len(web.asked), 3)
+
+
+class PackageReadingTests(unittest.TestCase):
+    """Packages as 7z sees them: archives inside archives."""
+
+    COMPONENT = "amd64_microsoft-windows-demo_31bf3856ad364e35_{}_none_0123abcd"
+
+    def read(self, files: dict[str, bytes], modules=("demo.dll", "other.sys")) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            package, work = Path(tmp) / "KB1.msu", Path(tmp) / "work"
+            package.write_bytes(builders.wim(files))
+            work.mkdir()
+            found = msu.module_files(package, work, set(modules))
+            self.assertEqual(list(work.iterdir()), [])  # nothing is left in the work folder
+            return found
+
+    def test_the_x64_copy_with_the_highest_version_is_taken_from_the_nested_archives(self):
+        inner = builders.wim({
+            self.COMPONENT.format("10.0.20348.261") + "/f/demo.dll": b"PA30 older",
+            self.COMPONENT.format("10.0.20348.288") + "/f/demo.dll": b"PA30 newer",
+            self.COMPONENT.format("10.0.20348.288") + "/r/demo.dll": b"PA30 back to the release",
+            self.COMPONENT.format("10.0.20348.230") + "/other.sys": b"MZ whole file",
+            "wow64_microsoft-windows-demo_31bf3856ad364e35_10.0.20348.300_none_0123abcd"
+            "/f/demo.dll": b"PA30 32-bit",
+            self.COMPONENT.format("10.0.20348.300") + "/f/untracked.dll": b"PA30 other",
+        })
+        stack = builders.wim({self.COMPONENT.format("10.0.20348.999") + "/f/demo.dll": b"PA30 no"})
+        found = self.read({"Windows10.0-KB1-x64.wim": inner, "note.txt": b"read me",
+                           "SSU-20348.999-x64.cab": stack, "WSUSSCAN.cab": stack})
+        self.assertEqual(found, {"demo.dll": ("10.0.20348.288", b"PA30 newer"),
+                                 "other.sys": ("10.0.20348.230", b"MZ whole file")})
+
+    def test_a_file_under_n_is_whole_and_is_taken_as_it_is_or_reported_unreadable(self):
+        image = builders.pe(version="10.0.26100.1150")
+        found = self.read({
+            self.COMPONENT.format("10.0.26100.1150") + "/n/demo.dll": image,
+            self.COMPONENT.format("10.0.26100.1150") + "/n/other.sys": b"neither a file nor a delta",
+        })
+        self.assertEqual(found, {"demo.dll": ("10.0.26100.1150", image),
+                                 "other.sys": ("10.0.26100.1150", msu.UNREADABLE)})
+
+    def test_a_cabinet_of_numbered_files_is_read_through_its_manifest(self):
+        manifest = (
+            '<File id="1" name="' + self.COMPONENT.format("10.0.14393.8519") + '\\demo.dll" '
+            'length="9"><Hash value="00"/><Delta><Source type="PA30" name="709"><Hash value="00"/>'
+            '</Source><Basis file="1"/></Delta></File>')
+        found = self.read({"_manifest_.cix.xml": manifest.encode(), "709": b"PA30 numbered",
+                           "5": b"PA30 another file"})
+        self.assertEqual(found, {"demo.dll": ("10.0.14393.8519", b"PA30 numbered")})
+
+    def psf(self, kind: str) -> dict:
+        index = (
+            '<File id="1" name="' + self.COMPONENT.format("10.0.26100.1150") + '\\f\\demo.dll" '
+            f'length="9"><Hash alg="SHA256" value="{"AB" * 32}" /><Delta><Source type="{kind}" '
+            'offset="16" length="11"><Hash alg="SHA256" value="FF" /></Source></Delta></File>')
+        return self.read({"express.psf": b"-" * 16 + b"PA30 in psf" + b"-" * 8,
+                          "express.wim": builders.wim({"express.psf.cix.xml": index.encode()})})
+
+    def test_a_single_payload_file_is_read_through_its_index(self):
+        self.assertEqual(self.psf("RAW"), {"demo.dll": ("10.0.26100.1150", b"PA30 in psf")})
+
+    def test_a_payload_compressed_once_more_is_unreadable_without_ms_delta(self):
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value=None):
+            self.assertEqual(self.psf("PA30"), {"demo.dll": ("10.0.26100.1150", msu.UNREADABLE)})
+        self.assertEqual(self.psf("XYZ"), {"demo.dll": ("10.0.26100.1150", msu.UNREADABLE)})
+
+    @unittest.skipUnless(HAVE_7Z, "7z is not installed")
+    def test_a_file_that_is_not_an_archive_holds_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "KB1.msu"
+            package.write_bytes(b"<html>an error page saved as a package</html>")
+            self.assertEqual(msu.module_files(package, Path(tmp), {"demo.dll"}), {})
+
+
+class Media(Server):
+    """The installation image: an archive holding sources/install.wim."""
+
+    NAME = "media.bin"
+
+    def media(self, files: dict[str, bytes]) -> Path:
+        path = self.cfg.root / "iso" / self.NAME
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(builders.wim({"sources/install.wim": builders.wim(files),
+                                       "setup.exe": b"MZ setup"}))
+        return path
+
+    def sync(self, **more) -> list[str]:
+        said: list[str] = []
+        media.sync(self.cfg, self.db, log=said.append, **more)
+        return said
+
+    def base(self):
+        return next(u for u in self.db.updates() if u["kb"] == "BASE")
+
+
+
+class MediaTests(Media):
+    def test_the_release_files_are_recorded_as_the_base_of_the_version(self):
+        image, driver = self.image("10.0.20348.1"), self.image("10.0.20348.1", self.STAMP + 1)
+        self.media({"Windows/System32/demo.dll": image,
+                    "Windows/System32/drivers/other.sys": driver,
+                    "Windows/SysWOW64/demo.dll": b"MZ the 32-bit copy",
+                    "Windows/System32/untracked.dll": b"MZ"})
+        said = self.sync()
+        self.assertEqual(said[0], "  Windows Server 2022: reading 2 module(s) from media.bin")
+        base = self.base()
+        self.assertEqual((base["line"], base["ubr"], base["label"]), (20348, None, "server-2022"))
+        files = self.files_of(base["id"])
+        self.assertEqual({m: (r["sha256"], r["version"], r["exact"]) for m, r in files.items()}, {
+            "demo.dll": (hashlib.sha256(image).hexdigest(), "10.0.20348.1", 1),
+            "other.sys": (hashlib.sha256(driver).hexdigest(), "10.0.20348.1", 1),
+        })
+        # The file itself is kept where the resolver looks for it: no twin can take its place.
+        cached = self.cfg.cache_dir / "demo.dll" / f"{self.STAMP:08X}9000" / "demo.dll"
+        self.assertEqual(cached.read_bytes(), image)
+        self.assertEqual(sorted(p.name for p in self.cfg.cache_dir.iterdir()),
+                         ["demo.dll", "other.sys"])  # the work folders are gone
+        self.assertEqual(self.sync(), [])  # read once per module
+        self.assertEqual(self.web.asked, [])
+
+    def test_a_file_that_says_nothing_about_the_release_is_skipped_and_named(self):
+        self.db.upsert_update(20348, 230, "KB5005575", "server-2022", "2021-09-14")
+        self.media({"Windows/System32/demo.dll": self.image("10.0.19041.1"),
+                    "Windows/System32/drivers/other.sys": self.image("10.0.20348.300")})
+        said = self.sync()
+        self.assertIn("  demo.dll 10.0.19041.1: not a 20348 file, skipped", said)
+        self.assertIn("  other.sys 10.0.20348.300: newer than the first update, skipped", said)
+        self.assertEqual(self.files_of(self.base()["id"]), {})
+
+    def test_a_file_without_a_version_is_skipped(self):
+        self.media({"Windows/System32/demo.dll": self.image(None)})
+        self.assertIn("  demo.dll: not an x64 file with a version, skipped", self.sync())
+
+    def test_only_the_versions_asked_for(self):
+        self.media({"Windows/System32/demo.dll": self.image("10.0.20348.1")})
+        self.assertEqual(self.sync(labels={"server-2025"}), [])
+        self.assertEqual([u["kb"] for u in self.db.updates()], [])
+
+    def test_a_missing_image_is_reported_and_looked_for_again_next_time(self):
+        self.assertEqual(self.sync(),
+                         ["  Windows Server 2022: iso/media.bin not found, release files not read"])
+        self.assertEqual(self.read_modules(self.base()["id"]), set())
+
+    def test_an_image_without_install_wim_is_reported(self):
+        path = self.cfg.root / "iso" / "media.bin"
+        path.parent.mkdir()
+        path.write_bytes(builders.wim({"readme.txt": b"not an installation image"}))
+        said = self.sync()
+        self.assertEqual(said[-1], "  Windows Server 2022: release files not read "
+                                   "(ValueError: media.bin: no sources/install.wim)")
+        self.assertEqual(self.read_modules(self.base()["id"]), set())
+
+
+class DownloadedMediaTests(Media):
+    """The same image, named by an address instead of a path."""
+
+    ADDRESS = "https://media.test/eval/SERVER_EVAL.iso"
+    CONFIG = CONFIG.replace('"iso/media.bin"', f'"{ADDRESS}"')
+    NAME = "SERVER_EVAL.iso"
+
+    def test_a_copy_in_the_iso_folder_is_used_without_any_request(self):
+        self.media({"Windows/System32/demo.dll": self.image("10.0.20348.1")})
+        said = self.sync()
+        self.assertEqual(said[0], "  Windows Server 2022: reading 2 module(s) from SERVER_EVAL.iso")
+        self.assertIn("demo.dll", self.files_of(self.base()["id"]))
+        self.assertEqual(self.web.asked, [])
+
+    def test_it_is_not_downloaded_without_room_for_it(self):
+        self.web.pages[self.ADDRESS] = builders.Reply(headers={"Content-Length": str(10**15)})
+        said = self.sync()
+        self.assertEqual(len(said), 1)
+        self.assertIn("the installation ISO is 1000000.0 GB and needs 2200000 GB free", said[0])
+        self.assertEqual(self.web.asked, [("HEAD", self.ADDRESS)])
+
+    def test_it_is_downloaded_read_and_deleted(self):
+        image = self.image("10.0.20348.1")
+        made = self.media({"Windows/System32/demo.dll": image})
+        content = made.read_bytes()
+        made.unlink()
+        self.web.pages[self.ADDRESS] = builders.Reply(
+            content, headers={"Content-Length": str(len(content))})
+        said = self.sync()
+        self.assertIn("downloading the installation ISO", said[0])
+        self.assertIn("save it as iso/SERVER_EVAL.iso", said[0])
+        self.assertIn("demo.dll", self.files_of(self.base()["id"]))
+        self.assertEqual([method for method, _ in self.web.asked], ["HEAD", "GET"])
+        self.assertFalse((self.cfg.cache_dir / ".iso").exists())
+
+
+class IndexTests(Server):
+    ENTRY = {"fileInfo": {"machineType": 0x8664, "version": "10.0.20348.1 (WinBuild.160101.0800)",
+                          "timestamp": 7, "virtualSize": 0x9000, "size": 100},
+             "windowsVersions": {
+                 "server-2022": {"BASE": {"windowsVersionInfo": {"releaseDate": "2021-08-18"}},
+                                 "KB5005575": {"updateInfo": {"releaseVersion": "20348.230",
+                                                              "releaseDate": "2021-09-14"}},
+                                 "KB1": {"updateInfo": {"releaseDate": "2021-09-01"}}},
+                 "unknown-version": {"KB2": {"updateInfo": {"releaseVersion": "12345.6",
+                                                            "releaseDate": "2022-01-01"}}}}}
+
+    def serve_index(self, module: str, content: dict) -> None:
+        self.web.pages[index.INDEX_URL.format(name=module)] = gzip.compress(
+            json.dumps(content).encode())
+
+    def test_the_index_of_a_module_is_fetched_and_stored(self):
+        self.serve_index("demo.dll", {"a" * 64: self.ENTRY})
+        said: list[str] = []
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertEqual(said, ["  demo.dll: 1 binaries in 3 update listings",
+                                "  other.sys: other.sys is not in the Winbindex index"])
+        binary = self.db.binary("a" * 64)
+        self.assertEqual((binary["version"], binary["timestamp"], binary["image_size"]),
+                         ("10.0.20348.1", 7, 0x9000))
+        listed = {(u["line"], u["ubr"], u["kb"], u["label"], u["released"])
+                  for u in self.db.updates()}
+        self.assertEqual(listed, {
+            (20348, None, "BASE", "server-2022", "2021-08-18"),
+            (20348, 230, "KB5005575", "server-2022", "2021-09-14"),
+            (12345, 6, "KB2", "unknown-version", "2022-01-01"),  # a version offsets.toml lacks
+        })  # KB1 has no build number: it is left out
+
+    def test_only_the_modules_asked_for_and_a_failure_does_not_stop_the_others(self):
+        self.web.pages[index.INDEX_URL.format(name="demo.dll")] = requests.ConnectionError("reset")
+        self.serve_index("other.sys", {"b" * 64: self.ENTRY})
+        said: list[str] = []
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertEqual(said, ["  demo.dll: reset", "  other.sys: 1 binaries in 3 update listings"])
+        self.web.asked.clear()
+        index.sync(self.cfg, self.db, log=said.append, modules=["other.sys"])
+        self.assertEqual(self.web.asked, [("GET", index.INDEX_URL.format(name="other.sys"))])
+
+
+class SyncTests(Server):
+    """What is fetched for a few updates, and in which order for all of them."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls: list[tuple] = []
+        for target, name, result in ((index, "sync", None), (catalog, "sync", None),
+                                     (media, "sync", None), (resolve, "fill_versions", None),
+                                     (resolve, "resolve_all", {"ok": 1})):
+            def stand_in(*args, _name=f"{target.__name__.split('.')[-1]}.{name}",
+                         _result=result, **kwargs):
+                kwargs.pop("log", None)
+                self.calls.append((_name, kwargs))
+                return _result
+
+            patch = unittest.mock.patch.object(target, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_everything_is_the_index_the_packages_the_media_then_the_files(self):
+        tally = sync.everything(self.cfg, self.db, retry=True, workers=3, log=lambda _: None)
+        self.assertEqual(tally, {"ok": 1})
+        self.assertEqual(self.calls, [
+            ("index.sync", {}), ("catalog.sync", {}), ("media.sync", {}),
+            ("resolve.resolve_all", {"retry": True, "workers": 3}),
+            ("resolve.fill_versions", {}),
+        ])
+        self.calls.clear()
+        self.assertEqual(sync.everything(self.cfg, self.db, resolve_offsets=False,
+                                         log=lambda _: None), {})
+        self.assertEqual([name for name, _ in self.calls],
+                         ["index.sync", "catalog.sync", "media.sync"])
+
+    def test_a_few_updates_fetch_what_they_need_and_nothing_else(self):
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.20348.230", 1, 1, 1)
+        first = self.db.upsert_update(20348, 230, "KB5005575", "server-2022", "2021-09-14")
+        self.db.link(first, "demo.dll", "a" * 64)
+        self.db.upsert_update(20348, 288, "KB5006699", "server-2022", "2021-10-12")
+        self.db.conn.commit()
+        chosen, tally = sync.some(self.cfg, self.db, lambda ups: [u for u in ups if u.ubr == 230],
+                                  refresh_index=False, log=lambda _: None)
+        self.assertEqual(([u.kb for u in chosen], tally), (["KB5005575"], {"ok": 1}))
+        self.assertEqual(self.calls, [
+            ("index.sync", {"modules": ["other.sys"]}),  # never indexed: just added to the file
+            ("catalog.sync", {"only": {20348: {"KB5005575"}}}),
+            ("media.sync", {"labels": {"server-2022"}}),  # other.sys has no file in that update
+            ("resolve.resolve_all", {"retry": False, "workers": 6, "only": {"a" * 64}}),
+        ])
+        self.calls.clear()
+        sync.some(self.cfg, self.db, lambda ups: [], log=lambda _: None)
+        self.assertEqual(self.calls[:2], [("index.sync", {}), ("catalog.sync", {"only": {}})])
+
+
+if __name__ == "__main__":
+    unittest.main()

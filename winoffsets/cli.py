@@ -40,9 +40,9 @@ def _pick(updates: list[browse.Update], query: str) -> browse.Update | None:
     return None
 
 
-def _table(updates: list[browse.Update], out=sys.stdout) -> None:
+def _table(updates: list[browse.Update], out=None) -> None:
     for u in updates:
-        print(f"{u.build:<18} {u.released:<11} {u.kb:<10} {u.edition}", file=out)
+        print(f"{u.build:<18} {u.released:<11} {u.kb:<10} {u.edition}", file=out or sys.stdout)
 
 
 def cmd_publish(cfg: Config, db: DB, args: argparse.Namespace) -> int:

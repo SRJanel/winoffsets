@@ -1,7 +1,10 @@
-"""Offline tests. Run with: python -m unittest discover tests"""
+"""Offline tests of the configuration, the lookups, the commands and the TUI.
+Run with: python -m unittest discover tests -v"""
 
 import contextlib
+import hashlib
 import io
+import json
 import os
 import struct
 from dataclasses import replace
@@ -12,6 +15,7 @@ from pathlib import Path
 
 from rich.text import Text
 
+import builders
 from winoffsets import browse, cli, edr, index, media, msu, sync, tui
 from winoffsets.config import Edition, Scan, load, parse_pattern, parse_symbol
 from winoffsets.db import DB, version_key
@@ -34,6 +38,10 @@ build = 19041
 symbols = ["Plain", "Stored = First | Second"]
 fields = ["_S.Member"]
 """
+
+
+def setUpModule():
+    builders.offline()
 
 
 def entry(version, timestamp, releases):
@@ -129,6 +137,23 @@ class BrowseTests(Fixture):
 
     def test_newest_first_and_media_last(self):
         self.assertEqual([u.kb for u in self.find("")], ["KB3", "KB2", "KB1", "BASE"])
+
+    def test_a_version_typed_in_full_is_one_term_and_quotes_keep_words_together(self):
+        updates = self.find("")
+        self.assertEqual(browse.terms(updates, "Windows 10 2004"), ["windows 10 2004"])
+        self.assertEqual(browse.terms(updates, '"2004 x" KB1'), ["2004 x", "kb1"])
+        self.assertEqual(browse.terms(updates, '"kb1 2020'), ["kb1", "2020"])  # a quote left open
+        self.assertEqual([u.kb for u in self.find("windows 10 22h2 2021-03")], ["KB3"])
+        self.assertEqual([u.kb for u in self.find("rtm")], ["BASE"])
+
+    def test_two_kbs_for_one_build_with_the_same_files_are_one_row(self):
+        for kb, date, sha in (("KB1b", "2020-09-15", "b"), ("KB0", "2020-09-01", "c")):
+            self.db.link(self.db.upsert_update(19041, 500, kb, "2004", date), "demo.dll", sha * 64)
+        self.db.conn.commit()
+        rows = self.find("19041.500")
+        self.assertEqual([u.kb for u in rows], ["KB1, KB1b", "KB0"])  # KB0 ships another file
+        self.assertEqual(rows[0].released, "2020-09-08")  # the date of the first of the two
+        self.assertEqual([u.kb for u in self.find("kb1b")], ["KB1, KB1b"])  # found by either
 
     def resolve_two(self):
         """Values for the files of KB1 and KB3; the release media stays without any."""
@@ -303,6 +328,210 @@ class CommandLineTests(Fixture):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)
         self.assertIn("KB1", err)
+
+    def test_nothing_matching_says_so(self):
+        self.assertEqual(self.run_cli("kb999"), (1, "", "No update matches 'kb999'.\n"))
+        self.assertEqual(self.run_cli("pull", "kb999")[0], 1)
+
+    def test_a_file_never_resolved_and_a_twin_are_flagged(self):
+        db = cli.DB(self.cfg.db_path)
+        db.conn.execute("UPDATE binaries SET state = 'new' WHERE sha256 = ?", ("a" * 64,))
+        db.conn.execute("UPDATE binaries SET verified = 0 WHERE sha256 = ?", ("c" * 64,))
+        db.conn.commit()
+        db.close()
+        _, out, _ = self.run_cli("19041", "rtm", "--offline")
+        self.assertTrue(out.startswith("19041 (RTM)  BASE "))
+        self.assertIn("demo.dll  10.0.19041.1  [not resolved yet: run 'update 19041']", out)
+        _, out, _ = self.run_cli("19045.900")
+        self.assertIn("demo.dll  10.0.19041.900  [read from a twin file with another version "
+                      "number]", out)
+
+    def test_offsets_toml_is_looked_for_in_the_current_folder_then_next_to_the_code(self):
+        with contextlib.chdir(self.tmp.name):
+            self.assertEqual(cli._config_path(None), Path("offsets.toml"))
+            self.assertEqual(cli._config_path("other.toml"), Path("other.toml"))
+        with tempfile.TemporaryDirectory() as empty, contextlib.chdir(empty):
+            self.assertEqual(cli._config_path(None),
+                             Path(cli.__file__).resolve().parent.parent / "offsets.toml")
+
+    def test_a_kb_number_shows_the_highest_build_number_it_has(self):
+        _, out, _ = self.run_cli("KB3", "-n", "plain")
+        self.assertEqual(out.splitlines()[:2], [
+            "19045.900  KB3  2021-03-09  Windows 10 2004 - 22H2",
+            "Same update and files: 19041.900 (file versions say 19041)",
+        ])
+        self.assertIn("  Plain                                        0x3          pdb", out)
+
+    def test_json_keeps_what_was_asked_for(self):
+        _, out, _ = self.run_cli("19045.900", "-n", "member", "--json")
+        data = json.loads(out)
+        self.assertEqual((data["build"], data["builds"], data["kb"]),
+                         ("19041.900", ["19041.900", "19045.900"], "KB3"))
+        module = data["modules"]["demo.dll"]
+        self.assertEqual(module["offsets"], {
+            "_S.Member": {"value": "0x8", "kind": "field", "source": "pdb"}})
+        self.assertEqual((module["version"], module["shipped_by_this_update"], module["sha256"]),
+                         ("10.0.19041.900", True, "c" * 64))
+
+    def test_a_file_from_an_earlier_update_says_where_it_comes_from(self):
+        _, out, _ = self.run_cli("19041.700")
+        self.assertIn("demo.dll  10.0.19041.500  [this update does not replace it; "
+                      "file from KB1 (.500)]", out)
+
+    def stale(self) -> None:
+        """Make the file of KB1 one that was resolved with an older offsets.toml."""
+        db = cli.DB(self.cfg.db_path)
+        db.save_result("b" * 64, "ok", None, "an older offsets.toml", None,
+                       [("Plain", "symbol", 2, None, "pdb")])
+        db.close()
+
+    def test_what_is_missing_for_a_build_is_fetched_before_it_is_shown(self):
+        self.stale()
+        with unittest.mock.patch.object(cli.sync, "some", return_value=([], {})) as some:
+            code, out, err = self.run_cli("19041.500")
+        self.assertEqual(code, 0)
+        self.assertIn("Resolving what is missing for this update...", err)
+        self.assertEqual(some.call_args.kwargs["refresh_index"], False)
+        self.assertEqual([u.kb for u in some.call_args.args[2](
+            browse.list_updates(self.cfg, cli.DB(self.cfg.db_path)))], ["KB1"])  # that update only
+
+    def test_without_a_network_what_is_stored_is_shown_with_a_note(self):
+        self.stale()
+        with unittest.mock.patch.object(cli.sync, "some", side_effect=OSError("no route to host")):
+            code, out, err = self.run_cli("19041.500")
+        self.assertEqual(code, 0)
+        self.assertIn("Could not resolve (no route to host); showing what is stored.", err)
+        self.assertIn("[offsets.toml changed since these were resolved: run 'update 19041.500']",
+                      out)
+        self.assertIn("Plain", out)
+
+    def test_offline_never_fetches(self):
+        self.stale()
+        with unittest.mock.patch.object(cli.sync, "some") as some:
+            code, out, err = self.run_cli("19041.500", "--offline")
+        self.assertEqual((code, err), (0, ""))
+        some.assert_not_called()
+
+    def test_status_counts_what_is_resolved_and_names_what_is_not_found_everywhere(self):
+        code, out, _ = self.run_cli("status", "-v")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [
+            "3 builds (UBRs) | 3 KBs | 1 Windows families, 2 versions | 2020-09 to 2021-03 | "
+            "1 modules, 3 offsets tracked | 3/3 binaries resolved | 6 values",
+            "binaries: 3 ok",
+            "demo.dll: 3 binaries resolved, 2/3 offsets found in all of them",
+            "   incomplete: Stored 0/3",
+        ])
+        self.assertNotIn("incomplete", self.run_cli("status")[1])
+
+    def test_search_lists_the_updates_matching_every_word(self):
+        code, out, _ = self.run_cli("search", "2004", "2020")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [
+            "19041.700          2020-12-08  KB2        Windows 10 2004 - 22H2",
+            "19041.500          2020-09-08  KB1        Windows 10 2004 - 22H2",
+        ])
+
+    def test_export_writes_csv_json_or_the_edrsandblast_files(self):
+        _, out, _ = self.run_cli("export", "kb3")
+        rows = [row.split(",") for row in out.splitlines()]
+        self.assertEqual(rows[0], list(browse.EXPORT_COLUMNS))
+        self.assertEqual([(r[0], r[9], r[11]) for r in rows[1:]], [
+            ("19041.900", "Plain", "0x3"), ("19041.900", "_S.Member", "0x8"),
+            ("19045.900", "Plain", "0x3"), ("19045.900", "_S.Member", "0x8"),
+        ])  # one row per build number, the symbols before the structure members
+        target = Path(self.tmp.name) / "out.json"
+        _, out, _ = self.run_cli("export", "-f", "json", "-o", str(target))
+        self.assertEqual(out, f"Wrote 4 updates to {target}\n")
+        self.assertEqual([u["kb"] for u in json.loads(target.read_text())],
+                         ["KB3", "KB2", "KB1", "BASE"])
+        folder = Path(self.tmp.name) / "Offsets"
+        _, out, _ = self.run_cli("export", "-f", "edrsandblast", "-o", str(folder))
+        self.assertIn("NtoskrnlOffsets.csv: 0 file versions", out)  # the kernel is not tracked here
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["CiOffsets.csv", "FltmgrOffsets.csv", "NtoskrnlOffsets.csv",
+                          "WdigestOffsets.csv"])
+
+    GUID = "0123456789ABCDEF0123456789ABCDEF"
+
+    def cached(self) -> tuple[bytes, bytes]:
+        """Put the file of KB3 and its PDB in the cache; nothing else can be downloaded."""
+        image = builders.pe(timestamp=3, image_size=0x1000, pdb=("demo.pdb", self.GUID, 1))
+        symbols = builders.pdb([("Plain", 1, 0)])
+        for name, key, data in (("demo.dll", "000000031000", image),
+                                ("demo.pdb", self.GUID + "1", symbols)):
+            path = self.cfg.cache_dir / name / key / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+        return image, symbols
+
+    def test_pull_copies_the_file_and_its_pdb_under_the_version_of_the_file(self):
+        image, symbols = self.cached()
+        out_dir = Path(self.tmp.name) / "pulled"
+        code, out, _ = self.run_cli("pull", "KB3", "--pdb", "-o", str(out_dir))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [str(out_dir / "demo_10.0.19041.900.dll"),
+                                            str(out_dir / "demo_10.0.19041.900.pdb")])
+        self.assertEqual((out_dir / "demo_10.0.19041.900.dll").read_bytes(), image)
+        self.assertEqual((out_dir / "demo_10.0.19041.900.pdb").read_bytes(), symbols)
+
+    def test_pull_of_a_module_that_is_not_tracked_says_so(self):
+        self.cached()
+        code, out, err = self.run_cli("pull", "KB3", "-m", "nosuch",
+                                      "-o", str(Path(self.tmp.name) / "pulled"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Nothing to download", err)
+
+    def test_update_alone_does_everything_then_prints_the_status(self):
+        with unittest.mock.patch.object(cli.sync, "everything") as everything:
+            code, out, _ = self.run_cli("update", "--retry", "--workers", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(everything.call_args.kwargs,
+                         {"retry": True, "workers": 2, "resolve_offsets": True})
+        self.assertEqual(out.splitlines()[0], "Syncing update index...")
+        self.assertIn("demo.dll: 3 binaries resolved", out)
+        with unittest.mock.patch.object(cli.sync, "everything") as everything:
+            self.run_cli("update", "--index-only")
+        self.assertFalse(everything.call_args.kwargs["resolve_offsets"])
+
+    def test_update_of_a_few_builds_lists_them_and_says_what_was_done(self):
+        def some(cfg, db, pick, **kwargs):
+            return pick(browse.list_updates(cfg, db)), {"ok": 2}
+
+        with unittest.mock.patch.object(cli.sync, "some", some):
+            code, out, _ = self.run_cli("update", "19041", "--latest")
+            self.assertEqual(code, 0)
+            self.assertEqual(out.splitlines()[1:], [
+                "19041.900          2021-03-09  KB3        Windows 10 2004 - 22H2",
+                "1 update(s) up to date, 2 binaries resolved now.",
+            ])
+            code, _, err = self.run_cli("update", "kb999")
+            self.assertEqual((code, err), (1, "No update matches 'kb999'.\n"))
+
+    def test_scans_passes_when_no_pattern_disagrees_with_a_pdb(self):
+        self.assertEqual(self.run_cli("scans"), (0, "", ""))  # no pattern in this configuration
+
+    def test_publish_writes_the_files_and_a_manifest_that_describes_them(self):
+        out_dir = Path(self.tmp.name) / "export"
+        answer = unittest.mock.Mock(stdout="abc1234\n")
+        with unittest.mock.patch("subprocess.run", return_value=answer):
+            code, out, _ = self.run_cli("publish", "-o", str(out_dir))
+        self.assertEqual((code, out), (
+            0, f"Wrote offsets.csv, offsets.json and MANIFEST.txt to {out_dir}/\n"))
+        manifest = (out_dir / "MANIFEST.txt").read_text()
+        self.assertIn(", code abc1234\n", manifest)
+        csv_bytes = (out_dir / "offsets.csv").read_bytes()
+        rows = csv_bytes.decode().splitlines()[1:]
+        self.assertEqual(len(rows), 10)  # 2 values for each of the 5 build numbers listed
+        self.assertRegex(manifest, r"updates +4\n")
+        self.assertRegex(manifest, r"rows in offsets.csv +10\n")
+        self.assertRegex(manifest, r"source pdb / scan +10 / 0\n")
+        self.assertRegex(manifest, r"shipped_by_this_update 0 +2\n")  # KB2 carries the file of KB1
+        if os.linesep == "\n":  # the checksums are those of the files as written here
+            self.assertIn(hashlib.sha256(csv_bytes).hexdigest(), manifest)
+            self.assertIn(hashlib.sha256((out_dir / "offsets.json").read_bytes()).hexdigest(),
+                          manifest)
+        self.assertTrue((out_dir / "edrsandblast" / "NtoskrnlOffsets.csv").is_file())
 
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
