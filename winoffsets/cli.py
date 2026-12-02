@@ -3,6 +3,7 @@
   winoffsets                    open the TUI
   winoffsets 19045.5965         offsets of that build (or a KB number)
   winoffsets 19045.5965 -n token    only the names containing "token"
+  winoffsets history _EPROCESS.Token    where its value changes, build after build
   winoffsets update             fetch new updates and resolve them
 """
 
@@ -178,6 +179,49 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_history(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    wanted = browse.tracked(cfg, args.name, [m.lower() for m in args.module])
+    if not wanted:
+        print(f"No tracked name contains {args.name}. What is tracked is listed in "
+              "offsets.toml: add the name there and run 'winoffsets update'.", file=sys.stderr)
+        return 1
+    query = " ".join(args.terms)
+    updates = browse.search(browse.list_updates(cfg, db), query)
+    if not updates:
+        print(f"No update matches '{query}'.", file=sys.stderr)
+        return 1
+    by_module: dict[str, list[str]] = {}
+    for module, name in wanted:
+        by_module.setdefault(module, []).append(name)
+    found = {(module, name): spans for module, names in by_module.items()
+             for name, spans in browse.history(cfg, db, updates, module, names).items()}
+    if args.json:
+        print(json.dumps([
+            {"module": module, "name": name,
+             "history": [browse.span_as_dict(cfg, span) for span in spans]}
+            for (module, name), spans in found.items()], indent=1))
+        return 0
+    for at, ((module, name), spans) in enumerate(found.items()):
+        print(("\n" if at else "") + f"{module}  {name}")
+        edition = None
+        for span in spans:
+            if span.edition != edition:
+                edition = span.edition
+                print(f"\n{edition}")
+            row = browse.span_as_dict(cfg, span)
+            where = row["from"] if span.updates == 1 else f"{row['from']} to {row['to']}"
+            since, until = row["released_from"], row["released_to"]
+            # Installation media read from an ISO has no date of its own.
+            dates = since if since == until else f"{since} to {until}".strip()
+            if span.value is None:
+                print(f"  {where:<30} {'-':<12} {span.why}")
+                continue
+            notes = [dates, "pattern" if span.source == "scan" else "",
+                     f"bits {span.bits}" if span.bits else ""]
+            print(f"  {where:<30} {row['value']:<12} {'  '.join(n for n in notes if n)}".rstrip())
+    return 0
+
+
 def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     update = _pick(browse.list_updates(cfg, db), " ".join(args.query))
     if update is None:
@@ -262,6 +306,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="do not download anything, show what is stored")
     p.set_defaults(func=cmd_show)
 
+    p = sub.add_parser("history", help="one offset across the updates: where its value changes")
+    p.add_argument("name", help="offset name; part of it is enough")
+    p.add_argument("terms", nargs="*",
+                   help="search terms that limit the updates, e.g. server 2022 or 2025-06")
+    p.add_argument("-m", "--module", action="append", default=[],
+                   help="only this module (part of the name is enough)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_history)
+
     p = sub.add_parser("pull", help="download the binaries of one update")
     p.add_argument("query", nargs="+")
     p.add_argument("-m", "--module", action="append", default=[], help="limit to a module")
@@ -287,13 +340,26 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("tui").set_defaults(func=cmd_tui)
 
     argv = list(sys.argv[1:] if argv is None else argv)
-    # "winoffsets 19045.5965" means "winoffsets show 19045.5965".
-    at = 0
+    # What comes before the command: -c and -h are ours, any other option is
+    # one of the command's that was typed first.
+    ours, early, at = [], [], 0
     while at < len(argv) and argv[at].startswith("-"):
-        at += 2 if argv[at] in ("-c", "--config") else 1
-    if at < len(argv) and argv[at] not in sub.choices:
-        argv.insert(at, "show")
-    args = parser.parse_args(argv)
+        if argv[at] in ("-c", "--config"):
+            ours += argv[at : at + 2]
+            at += 2
+        else:
+            (ours if argv[at].startswith(("-c", "--config=", "-h", "--help")) else early).append(
+                argv[at])
+            at += 1
+    rest = argv[at:]
+    args = parser.parse_args(ours)
+    if rest or early:
+        # "winoffsets 19045.5965" means "winoffsets show 19045.5965".
+        named = bool(rest) and rest[0] in sub.choices
+        command = rest[0] if named else "show"
+        # Options and words in any order: "20348 -n token latest".
+        args = sub.choices[command].parse_intermixed_args(early + rest[named:], namespace=args)
+        args.command = command
     path = _config_path(args.config)
     if not path.is_file():
         parser.exit(2, f"winoffsets: {path} not found. Run it from the winoffsets folder, "

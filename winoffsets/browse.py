@@ -260,6 +260,119 @@ def updates_with(found: Lookup, updates: list[Update], terms: list[str]) -> list
     ]
 
 
+# One offset across the updates (`winoffsets history`).
+
+
+@dataclass(frozen=True)
+class Span:
+    """Updates that follow each other in one Windows family and give an offset one value."""
+    edition: str  # 'Windows 10 2004 - 22H2'
+    first: Update
+    last: Update
+    updates: int
+    value: int | None  # None: no value in these updates, and *why* says the reason
+    bits: str | None = None
+    source: str | None = None
+    why: str | None = None
+
+
+def tracked(cfg: Config, text: str, modules: list[str] | None = None) -> list[tuple[str, str]]:
+    """The tracked offsets a text stands for, as (module, name).
+
+    The name that is exactly the text when there is one, otherwise every name
+    containing it; case does not matter. *modules* keeps the modules whose
+    name contains one of these.
+    """
+    text = text.lower()
+    found = []
+    for module in cfg.modules.values():
+        if modules and not any(m in module.name for m in modules):
+            continue
+        names = [s.name for s in module.symbols] + list(module.fields)
+        names += [s.name for s in module.scans]
+        found += [(module.name, name) for name in dict.fromkeys(names) if text in name.lower()]
+    return [pair for pair in found if pair[1].lower() == text] or found
+
+
+def timeline(cfg: Config, updates: list[Update]) -> list[list[Update]]:
+    """The updates of each servicing line, oldest first.
+
+    Updates follow their build number. The release of the Windows version
+    that opens a line comes first. A later version on the same line (20H2 on
+    19041) was released with files of its time: it is placed at its date.
+    """
+    lines: dict[int, list[Update]] = {}
+    for update in updates:
+        lines.setdefault(update.line, []).append(update)
+    ordered = []
+    for line in sorted(lines):
+        numbered = sorted((u for u in lines[line] if u.ubr is not None), key=lambda u: u.ubr)
+        placed = [((u.ubr, 0, ""), u) for u in numbered]
+        for release in (u for u in lines[line] if u.ubr is None):
+            own = cfg.edition(release.label)
+            earlier = [u.ubr for u in numbered if u.released and u.released <= release.released]
+            after = max(earlier, default=-1) if own and own.build != line else -1
+            placed.append(((after, 1, release.released), release))
+        ordered.append([u for _, u in sorted(placed, key=lambda p: p[0])])
+    return ordered
+
+
+def history(cfg: Config, db: DB, updates: list[Update], module: str,
+            names: list[str]) -> dict[str, list[Span]]:
+    """Where the value of each of *names* changes across *updates*, for one module."""
+    digest = cfg.modules[module].digest
+    values: dict[str, dict[str, tuple]] = {name: {} for name in names}
+    for sha256, name, value, bits, source in db.conn.execute(
+        "SELECT o.sha256, o.name, o.value, o.bits, o.source FROM offsets o "
+        "JOIN binaries b ON b.sha256 = o.sha256 WHERE b.module = ? "
+        f"AND o.name IN ({','.join('?' * len(names))})", (module, *names),
+    ):
+        values[name][sha256] = (value, bits, source, None)
+    spans: dict[str, list[Span]] = {name: [] for name in names}
+    for run in timeline(cfg, updates):
+        edition = family_name(cfg, run[0].line)
+        for update in run:
+            row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
+            binary = db.files_for(row, [module]).get(module, (None, None))[0]
+            if binary is None:
+                missing = "no file known for these builds"
+            elif binary["state"] == "new":
+                missing = "not resolved yet: run 'winoffsets update'"
+            elif binary["state"] != "ok":
+                missing = binary["detail"] or binary["state"]
+            elif binary["digest"] != digest:
+                missing = "resolved before offsets.toml last changed: run 'winoffsets update'"
+            else:
+                missing = "not in the PDB of these builds"
+            for name in names:
+                found = values[name].get(binary["sha256"]) if binary is not None else None
+                value, bits, source, why = found or (None, None, None, missing)
+                last = spans[name][-1] if spans[name] else None
+                if last and last.first.line == update.line and (
+                        last.value, last.bits, last.source, last.why) == (value, bits, source, why):
+                    spans[name][-1] = replace(last, last=update, updates=last.updates + 1)
+                else:
+                    spans[name].append(Span(edition, update, update, 1, value, bits, source, why))
+    return spans
+
+
+def span_as_dict(cfg: Config, span: Span) -> dict:
+    first, last = (u.build if u.ubr is not None else builds(cfg, u)[0]
+                   for u in (span.first, span.last))
+    return {
+        "edition": span.edition,
+        "from": first,
+        "to": last,
+        "released_from": span.first.released,
+        "released_to": span.last.released,
+        "updates": span.updates,
+        "value": None if span.value is None else f"0x{span.value:X}",
+        **({"bits": span.bits} if span.bits else {}),
+        **({"source": span.source} if span.source else {}),
+        **({"why": span.why} if span.why else {}),
+    }
+
+
 def builds(cfg: Config, update: Update) -> list[str]:
     """Every build string a machine with this update can report.
 

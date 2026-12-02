@@ -28,6 +28,7 @@ ntoskrnl.exe  10.0.19041.5965
 wdigest.dll  10.0.19041.5915  [read from a twin file with another version number]
   l_LogSessList                                0x45488      pdb
 $ winoffsets KB5136487 -m lsasrv --json    # by KB, one module, as JSON
+$ winoffsets history _EPROCESS.Token       # the builds where its value changes
 $ winoffsets                               # the TUI: search and browse (below)
 $ winoffsets update                        # fetch the updates released since
 ```
@@ -136,6 +137,37 @@ What the output tells you besides the values:
 
 If the name or the module you ask for is not tracked, it says so and exits
 with status 1.
+
+`winoffsets history` follows one offset through the updates of every Windows
+version, with a row each time the value changes:
+
+```
+$ winoffsets history _EPROCESS.Token
+ntoskrnl.exe  _EPROCESS.Token
+
+Windows 10 1903 - 1909
+  18362 (RTM) to 18362.145       0x360        2019-05-21 to 2019-05-29
+  18362.175                      -            not on the symbol server
+  18362.207 to 18362.2274        0x360        2019-06-27 to 2022-05-10
+
+Windows 10 2004 - 22H2
+  19041 (RTM) to 19041.7850      0x4B8        2020-05-27 to 2026-11-13
+...
+```
+
+Builds are written with the number their files carry: 19041.7850 is also
+19045.7850. A stretch without a value is listed with the reason. The name is
+matched as with `-n`, except that a name typed in full is followed alone.
+Words after it limit the updates, as in a search, and `-m` and `--json` work
+as above:
+
+```
+winoffsets history LogonSessionList server 2022
+winoffsets history token -m ntoskrnl 2025 --json
+```
+
+A structure member changes a few times in ten years. The address of a symbol
+changes almost every time its file is rebuilt.
 
 The TUI has the updates on top and the offsets of the selected one below
 (side by side from about 175 columns). `/` searches the updates by build, KB,

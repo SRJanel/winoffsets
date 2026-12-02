@@ -207,6 +207,71 @@ class BrowseTests(Fixture):
                             for view in browse.details(self.cfg, self.db, u))]
             self.assertEqual(having(text), shown, text)
 
+    def history(self, name, text=""):
+        spans = browse.history(self.cfg, self.db, self.find(text), "demo.dll", [name])[name]
+        rows = [browse.span_as_dict(self.cfg, span) for span in spans]
+        return [(r["from"], r["to"], r["updates"], r["value"] or r["why"]) for r in rows]
+
+    def test_history_is_one_row_for_each_run_of_updates_with_the_same_value(self):
+        self.resolve_two()
+        unresolved = ("19041 (RTM)", "19041 (RTM)", 1, "not resolved yet: run 'winoffsets update'")
+        self.assertEqual(self.history("Plain"), [
+            unresolved,
+            ("19041.500", "19041.700", 2, "0xE2640"),  # KB2 does not replace the file of KB1
+            ("19041.900", "19041.900", 1, "0xE2700"),
+        ])
+        self.assertEqual(self.history("_S.Member"), [
+            unresolved, ("19041.500", "19041.900", 3, "0x8")])
+        self.assertEqual(self.history("Plain", "kb2"), [("19041.700", "19041.700", 1, "0xE2640")])
+        # What history says of an update is what the update itself shows.
+        for update in self.find(""):
+            (view,) = browse.details(self.cfg, self.db, update)
+            shown = {o["name"]: f"0x{o['value']:X}" for o in view.offsets}
+            for name in ("Plain", "_S.Member"):
+                (row,) = self.history(name, update.kb)
+                self.assertEqual(row[3] if row[3].startswith("0x") else None, shown.get(name))
+
+    def test_history_says_why_a_stretch_has_no_value(self):
+        digest = self.cfg.modules["demo.dll"].digest
+        member = [("_S.Member", "field", 8, None, "pdb")]
+        self.db.save_result("a" * 64, "unavailable", "not on the symbol server", digest, None, [])
+        self.db.save_result("b" * 64, "ok", None, digest, None, member)
+        self.db.save_result("c" * 64, "ok", None, "an older offsets.toml", None, member)
+        self.db.upsert_update(22000, 100, "KB9", "none", "2021-10-12")  # ships nothing we track
+        self.assertEqual(self.history("Plain"), [
+            ("19041 (RTM)", "19041 (RTM)", 1, "not on the symbol server"),
+            ("19041.500", "19041.700", 2, "not in the PDB of these builds"),
+            ("19041.900", "19041.900", 1,
+             "resolved before offsets.toml last changed: run 'winoffsets update'"),
+            ("22000.100", "22000.100", 1, "no file known for these builds"),
+        ])
+        self.assertEqual(self.history("_S.Member")[1], ("19041.500", "19041.900", 3, "0x8"))
+
+    def test_the_release_of_a_later_version_is_placed_at_its_date_among_the_updates(self):
+        later = self.db.upsert_update(19041, None, "BASE", "22H2", "2021-01-15")
+        self.db.link(later, "demo.dll", "b" * 64)
+        self.db.conn.commit()
+        (run,) = browse.timeline(self.cfg, self.find(""))
+        self.assertEqual([browse.span_as_dict(self.cfg, browse.Span("", u, u, 1, 0))["from"]
+                          for u in run],
+                         ["19041 (RTM)", "19041.500", "19041.700", "19045 (RTM)", "19041.900"])
+        self.resolve_two()
+        self.assertEqual(self.history("Plain")[1], ("19041.500", "19045 (RTM)", 3, "0xE2640"))
+
+    def test_a_name_typed_exactly_is_the_only_one_followed(self):
+        self.assertEqual(browse.tracked(self.cfg, "plain"), [("demo.dll", "Plain")])
+        self.assertEqual(browse.tracked(self.cfg, "s"),
+                         [("demo.dll", "Stored"), ("demo.dll", "_S.Member")])
+        self.assertEqual(browse.tracked(self.cfg, "nosuchname"), [])
+        self.assertEqual(browse.tracked(self.cfg, "plain", ["demo"]), [("demo.dll", "Plain")])
+        self.assertEqual(browse.tracked(self.cfg, "plain", ["lsasrv"]), [])
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG.replace('"Plain", ', '"Plain", "PlainList", '))
+        more = load(path)
+        self.assertEqual(browse.tracked(more, "PLAIN"), [("demo.dll", "Plain")])
+        self.assertEqual(browse.tracked(more, "plai"),
+                         [("demo.dll", "Plain"), ("demo.dll", "PlainList")])
+
     def test_file_not_reshipped_is_carried_and_flagged(self):
         (view,) = browse.details(self.cfg, self.db, self.find("KB2")[0])
         self.assertEqual(view.version, "10.0.19041.500")
@@ -328,6 +393,61 @@ class CommandLineTests(Fixture):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)
         self.assertIn("KB1", err)
+
+    def test_history_prints_where_a_value_changes(self):
+        code, out, _ = self.run_cli("history", "plain")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [
+            "demo.dll  Plain",
+            "",
+            "Windows 10 2004 - 22H2",
+            f"  {'19041 (RTM)':<30} 0x1",
+            f"  {'19041.500 to 19041.700':<30} {'0x2':<12} 2020-09-08 to 2020-12-08",
+            f"  {'19041.900':<30} {'0x3':<12} 2021-03-09",
+        ])
+        _, out, _ = self.run_cli("history", "member", "-m", "demo", "2021")  # words after an option
+        self.assertEqual(out.splitlines()[3:], [f"  {'19041.900':<30} {'0x8':<12} 2021-03-09"])
+
+    def test_history_names_a_pattern_the_bits_and_a_stretch_without_a_value(self):
+        db = cli.DB(self.cfg.db_path)
+        digest = self.cfg.modules["demo.dll"].digest
+        db.save_result("b" * 64, "ok", None, digest, None, [("Plain", "symbol", 2, None, "pdb")])
+        db.save_result("c" * 64, "ok", None, digest, None,
+                       [("_S.Member", "field", 8, "3:2", "scan")])
+        db.close()
+        _, out, _ = self.run_cli("history", "_S.Member")
+        self.assertEqual(out.splitlines()[3:], [
+            f"  {'19041 (RTM)':<30} 0x8",
+            f"  {'19041.500 to 19041.700':<30} {'-':<12} not in the PDB of these builds",
+            f"  {'19041.900':<30} {'0x8':<12} 2021-03-09  pattern  bits 3:2",
+        ])
+
+    def test_history_of_several_names_and_as_json(self):
+        _, out, _ = self.run_cli("history", "s")  # Stored and _S.Member
+        self.assertEqual([line for line in out.splitlines() if line.startswith("demo.dll")],
+                         ["demo.dll  Stored", "demo.dll  _S.Member"])
+        _, out, _ = self.run_cli("history", "plain", "--json")
+        (only,) = json.loads(out)
+        self.assertEqual((only["module"], only["name"], len(only["history"])),
+                         ("demo.dll", "Plain", 3))
+        self.assertEqual(only["history"][1], {
+            "edition": "Windows 10 2004 - 22H2", "from": "19041.500", "to": "19041.700",
+            "released_from": "2020-09-08", "released_to": "2020-12-08", "updates": 2,
+            "value": "0x2", "source": "pdb"})
+
+    def test_history_of_a_name_or_of_updates_that_do_not_exist_says_so(self):
+        code, out, err = self.run_cli("history", "nosuchname")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("No tracked name contains nosuchname.", err)
+        self.assertEqual(self.run_cli("history", "plain", "kb999"),
+                         (1, "", "No update matches 'kb999'.\n"))
+
+    def test_options_and_words_are_taken_in_any_order(self):
+        expected = self.run_cli("19041", "latest", "-n", "member")
+        self.assertEqual(self.run_cli("19041", "-n", "member", "latest"), expected)
+        self.assertEqual(self.run_cli("-n", "member", "19041", "latest"), expected)
+        self.assertEqual(self.run_cli("show", "-n", "member", "19041", "latest"), expected)
+        self.assertIn("incomplete", self.run_cli("-v", "status")[1])
 
     def test_nothing_matching_says_so(self):
         self.assertEqual(self.run_cli("kb999"), (1, "", "No update matches 'kb999'.\n"))
