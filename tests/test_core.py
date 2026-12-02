@@ -1009,6 +1009,7 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
     async def test_a_click_or_enter_copies_the_value_and_says_what_happened(self):
         async with self.opened() as (app, pilot):
             hint = app.query_one("#hint")
+            app.HINT_SECONDS = {True: 600, False: 600}  # still there when a slow machine looks
             with unittest.mock.patch.object(tui, "to_clipboard", return_value=True) as program:
                 await pilot.click("#offsets", offset=(5, 1))  # the file name: nothing to copy
                 await pilot.pause()

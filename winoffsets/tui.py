@@ -172,6 +172,7 @@ class Tui(App):
                         "module, then each new Server update package (0.1 to 2 GB each)"),
     ]
     LIST_KEYS = {"focus", "resolve", "export", "pull", "update", "stop"}
+    HINT_SECONDS = {True: 2, False: 5}  # how long "copied" stays, and "may not be copied"
 
     def __init__(self, cfg: Config, db: DB) -> None:
         super().__init__()
@@ -445,7 +446,7 @@ class Tui(App):
         label.display = True
         self.hinted += 1
         hinted = self.hinted
-        self.set_timer(2 if sure else 5,
+        self.set_timer(self.HINT_SECONDS[sure],
                        lambda: hinted == self.hinted and setattr(label, "display", False))
 
     def say(self, text: str = "", kind: str = "") -> None:
