@@ -367,6 +367,17 @@ def wim(files: dict[str, bytes]) -> bytes:
         return (Path(tmp) / "made.wim").read_bytes()
 
 
+def seven_zip(case: unittest.TestCase, installed: bool = True) -> None:
+    """For a test that stands in for the reading of archives, or reads none: the tool
+    finds 7z, or does not, whatever this machine has."""
+    real = shutil.which
+    patch = unittest.mock.patch.object(
+        shutil, "which", lambda name, *a, **k: (
+            ("/usr/bin/7z" if installed else None) if name == "7z" else real(name, *a, **k)))
+    patch.start()
+    case.addCleanup(patch.stop)
+
+
 # ── the network ───────────────────────────────────────────────────────
 
 

@@ -231,6 +231,7 @@ class Catalog(Server):
     def setUp(self):
         super().setUp()
         self.web.pages[catalog.HISTORY_URL] = self.HISTORY
+        builders.seven_zip(self)  # the reading of a package is stood in for below
         self.packages: dict[str, object] = {}  # KB -> {module: (version, payload)}, or an error
         self.read: list[tuple[str, set[str]]] = []  # the packages read, and for which modules
 
@@ -347,8 +348,8 @@ class CatalogSyncTests(Catalog):
         self.assertEqual(self.files_of(self.update("KB5005575")["id"])["demo.dll"]["sha256"], sha)
 
     def test_without_7z_no_package_is_downloaded(self):
-        with unittest.mock.patch.object(catalog.shutil, "which", return_value=None):
-            said = self.sync()
+        builders.seven_zip(self, installed=False)
+        said = self.sync()
         self.assertEqual(said[-1],
                          "  Windows Server 2022: 7z is not installed, the update packages are not read")
         self.assertEqual((self.downloaded, self.read), ([], []))
@@ -738,15 +739,15 @@ class MediaTests(Media):
         self.assertEqual([u["kb"] for u in self.db.updates()], [])
 
     def test_a_missing_image_is_reported_and_looked_for_again_next_time(self):
-        with unittest.mock.patch.object(media.shutil, "which", return_value="/usr/bin/7z"):
-            said = self.sync()
+        builders.seven_zip(self)
+        said = self.sync()
         self.assertEqual(said,
                          ["  Windows Server 2022: iso/media.bin not found, release files not read"])
         self.assertEqual(self.read_modules(self.base()["id"]), set())
 
     def test_without_7z_the_image_is_not_looked_for(self):
-        with unittest.mock.patch.object(media.shutil, "which", return_value=None):
-            said = self.sync()
+        builders.seven_zip(self, installed=False)
+        said = self.sync()
         self.assertEqual(said, ["  Windows Server 2022: 7z is not installed, release files not read"])
         self.assertEqual(self.read_modules(self.base()["id"]), set())
 
@@ -776,8 +777,8 @@ class DownloadedMediaTests(Media):
 
     def test_it_is_not_downloaded_without_room_for_it(self):
         self.web.pages[self.ADDRESS] = builders.Reply(headers={"Content-Length": str(10**15)})
-        with unittest.mock.patch.object(media.shutil, "which", return_value="/usr/bin/7z"):
-            said = self.sync()
+        builders.seven_zip(self)
+        said = self.sync()
         self.assertEqual(len(said), 1)
         self.assertIn("the installation ISO is 1000000.0 GB and needs 2200000 GB free", said[0])
         self.assertEqual(self.web.asked, [("HEAD", self.ADDRESS)])

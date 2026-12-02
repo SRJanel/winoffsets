@@ -423,6 +423,7 @@ class BrowseTests(Fixture):
     def test_media_is_read_once_per_module(self):
         cfg = replace(self.cfg, editions=(
             Edition("srv", "Server", 20348, 20348, catalog_title="x", media="iso/none.iso"),))
+        builders.seven_zip(self)  # nothing is read here: the file is looked for, and is not there
         said = []
         media.sync(cfg, self.db, log=said.append)
         self.assertIn("not found", said[0])  # a missing file is reported, not fatal
