@@ -17,7 +17,7 @@ from rich.text import Text
 
 import builders
 from winoffsets import browse, cli, edr, index, media, msu, sync, tui
-from winoffsets.config import Edition, Scan, load, parse_pattern, parse_symbol
+from winoffsets.config import ConfigError, Edition, Scan, load, parse_pattern, parse_symbol
 from winoffsets.db import DB, version_key
 from winoffsets.pdb import plain_name
 from winoffsets.pe import PE
@@ -93,6 +93,58 @@ class ConfigTests(Fixture):
         self.assertNotEqual(load(path).modules["demo.dll"].digest,
                             self.cfg.modules["demo.dll"].digest)
 
+
+    def mistake(self, text: str) -> str:
+        """What is said of a file with this content, after the name of the file."""
+        path = Path(self.tmp.name) / "mistake.toml"
+        path.write_text(text)
+        with self.assertRaises(ConfigError) as refused:
+            load(path)
+        start = f"{path.resolve()}: "
+        self.assertTrue(str(refused.exception).startswith(start))
+        return str(refused.exception)[len(start):]
+
+    def test_a_mistake_in_the_file_is_named_with_its_place(self):
+        module, scan = '[modules."Demo.dll"]', '\n[[modules."Demo.dll".scan]]\n'
+        for change, said in (
+            (('symbols =', 'symbol ='),  # would be ignored: nothing tracked, nothing said
+             f"{module}: unknown key 'symbol'. Known: symbols, fields, scan"),
+            (('["Plain", "Stored = First | Second"]', '"Plain"'),  # would be read letter by letter
+             f"{module}: symbols must be a list in [ ]"),
+            (('["Plain", ', '[7, '), f'{module}: symbols must be a list of names in quotes, '
+                                     'like ["A", "B"]'),
+            (('"_S.Member"', '"Member"'), f"{module}: field 'Member' must be written Struct.Member"),
+            (('build = 19045', 'build = "19045"'), "[[editions]] 22H2: build must be a whole number"),
+            (('build = 19041\n[modules', 'bild = 19041\n[modules'),
+             "[[editions]] 2004: unknown key 'bild'. Known: label, name, build, line, aliases, "
+             "catalog_title, history_url, released, media"),
+            (('label = "2004"\n', ''), "[[editions]]: label is missing"),
+        ):
+            self.assertEqual(self.mistake(CONFIG.replace(*change)), said)
+        for more, said in (
+            (scan + 'pattern = "48 8D"', f"a scan of {module}: name is missing"),
+            (scan + 'name = "x"\npattern = "48 8D ZZ"',
+             f"scan x of {module}: 'ZZ' in a pattern is neither a byte in hex (48, 8D) nor ??"),
+            (scan + 'name = "x"\npattern = "?? ??"',
+             f"scan x of {module}: the pattern has no byte to look for"),
+            (scan + 'name = "x"\npattern = "48"\ndisp = 1', f"a scan of {module}: unknown key 'disp'. "
+             "Known: name, pattern, disp_offset, min_build, max_build"),
+            ('\n[settings]\ncache_limit = 5', "[settings]: unknown key 'cache_limit'. "
+                                              "Known: database, cache_dir, cache_limit_gb"),
+            ('\n[extra]\nx = 1', "the file: unknown key 'extra'. Known: settings, editions, modules"),
+        ):
+            self.assertEqual(self.mistake(CONFIG + more), said)
+        self.assertIn("line 13", self.mistake(CONFIG.replace('"Plain", ', '"Plain, ')))  # TOML itself
+
+    def test_the_command_reports_such_a_mistake_without_a_traceback(self):
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG.replace("symbols =", "symbol ="))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            cli.main(["-c", str(path), "status"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(err.getvalue(), f"winoffsets: {path.resolve()}: [modules.\"Demo.dll\"]: "
+                                         "unknown key 'symbol'. Known: symbols, fields, scan\n")
 
     def test_an_entry_listed_twice_counts_once(self):
         path = Path(self.tmp.name) / "offsets.toml"

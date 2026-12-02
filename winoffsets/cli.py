@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from . import browse, edr, publish, resolve, sync
-from .config import Config, load
+from .config import Config, ConfigError, load
 from .db import DB
 
 
@@ -384,7 +384,10 @@ def main(argv: list[str] | None = None) -> int:
     if not path.is_file():
         parser.exit(2, f"winoffsets: {path} not found. Run it from the winoffsets folder, "
                        "or give the file with -c.\n")
-    cfg = load(path)
+    try:
+        cfg = load(path)
+    except ConfigError as exc:
+        parser.exit(2, f"winoffsets: {exc}\n")
     db = DB(cfg.db_path)
     try:
         return (args.func if args.command else cmd_tui)(cfg, db, args)
