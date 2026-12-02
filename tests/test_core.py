@@ -286,6 +286,13 @@ class BrowseTests(Fixture):
         self.assertEqual(self.history("_S.Member"), [
             unresolved, ("19041.500", "19041.900", 3, "0x8")])
         self.assertEqual(self.history("Plain", "kb2"), [("19041.700", "19041.700", 1, "0xE2640")])
+        # Another Windows with the same value is another row: a row never spans two of them.
+        other = self.db.upsert_update(20000, 1, "KB8", "none", "2021-04-01")
+        self.db.link(other, "demo.dll", "c" * 64)
+        self.assertEqual(self.history("_S.Member")[-2:], [
+            ("19041.500", "19041.900", 3, "0x8"), ("20000.1", "20000.1", 1, "0x8")])
+        self.db.conn.execute("DELETE FROM update_files WHERE update_id = ?", (other,))
+        self.db.conn.execute("DELETE FROM updates WHERE id = ?", (other,))
         # What history says of an update is what the update itself shows.
         for update in self.find(""):
             (view,) = browse.details(self.cfg, self.db, update)
@@ -738,6 +745,15 @@ class CommandLineTests(Fixture):
                                       "-o", str(Path(self.tmp.name) / "pulled"))
         self.assertEqual((code, out), (1, ""))  # and no cache folder was needed for that
         self.assertEqual(err, "Nothing to download: no tracked module matches.\n")
+
+    def test_pull_names_a_module_the_update_has_no_file_for(self):
+        db = cli.DB(self.cfg.db_path)
+        db.upsert_update(22000, 100, "KB9", "none", "2021-10-12")  # ships nothing we track
+        db.conn.commit()
+        db.close()
+        code, out, err = self.run_cli("pull", "KB9", "-o", str(Path(self.tmp.name) / "pulled"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith("Not downloaded: demo.dll: no file known"))
 
     def test_pull_writes_what_it_can_and_names_what_it_could_not_get(self):
         image, _ = self.cached()

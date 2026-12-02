@@ -253,6 +253,9 @@ Only the build you ask for is resolved. `winoffsets update` does all of them,
 one file and one PDB per build, so count an hour for a new module.
 `winoffsets update 26100` and `winoffsets update --latest` do a part.
 
+A mistake in the file is reported with the place it is at: a misspelt key, a
+name without its brackets, a pattern that is not hex.
+
 ### A symbol in a module that is already tracked
 
 Add the name to the `symbols` list of the module.
