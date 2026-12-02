@@ -58,10 +58,21 @@ if [ -n "$packages" ]; then
         echo "This script does not know the package manager of this system."
         echo "Install by your own means: $packages"
     else
-        [ "$(id -u)" -eq 0 ] || install="sudo $install"
+        # apt-get reads the package lists first: a system that never did, or did
+        # long ago, does not find the packages.
+        refresh=""
+        if have apt-get; then refresh="apt-get update"; fi
+        if [ "$(id -u)" -ne 0 ]; then
+            install="sudo $install"
+            refresh=${refresh:+sudo $refresh}
+        fi
         echo "Installing $packages"
         [ -z "$venv" ] || echo "  $venv: Python cannot make a virtual environment without it"
         [ -z "$clipboard" ] || echo "  $clipboard: the TUI copies a value on a click through it"
+        if [ -n "$refresh" ]; then
+            echo "+ $refresh"
+            $refresh || echo "That did not work. Trying with the package lists already here."
+        fi
         echo "+ $install $packages"
         # shellcheck disable=SC2086  # a command and its arguments, split on purpose
         if $install $packages; then

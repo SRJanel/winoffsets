@@ -55,8 +55,9 @@ winoffsets 19045.5965
 
 `install.sh` needs Python 3.11 or later. It creates a virtual environment in
 the folder (`.venv`) with the Python packages, and links the `winoffsets`
-command into `~/.local/bin`. That is enough to look things up: the database
-comes with the repo and no network is used.
+command into `~/.local/bin`. When that folder is not in your `PATH` yet, the
+script says so and prints the full path of the command. That is enough to
+look things up: the database comes with the repo and no network is used.
 
 The script also installs a clipboard program when none is usable,
 `wl-clipboard` on Wayland or `xclip` on X11: the TUI copies a value on a
@@ -66,14 +67,16 @@ On Debian and Ubuntu `python3-venv` is installed the same way when it is
 missing. To remove winoffsets, delete the folder and the link
 `~/.local/bin/winoffsets`.
 
-Without the script, or on Windows:
+Without the script, or on Windows, the same by hand:
 
 ```
+python3 -m venv .venv
+. .venv/bin/activate                  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python -m winoffsets 19045.5965
 ```
 
-`pip install -e .` in place of the first line also gives the `winoffsets`
+`pip install -e .` in place of the third line also gives the `winoffsets`
 command, from any folder. Keep the `-e`: the tool looks for its database next
 to the code.
 
