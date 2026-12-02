@@ -14,7 +14,7 @@ from pathlib import Path
 from .config import Config
 from .db import DB
 from .pe import PE
-from .symsrv import Store
+from .symsrv import NotAvailable, Store
 
 
 @dataclass(frozen=True)
@@ -68,9 +68,13 @@ def list_updates(cfg: Config, db: DB) -> list[Update]:
         words = [row["kb"], row["label"], row["released"] or "", str(row["line"])]
         for e in family:
             words += [e.name, e.label, *e.aliases]
-        if row["ubr"] is None:  # release media belongs to one edition only
+        if row["ubr"] is None:
+            # The release of one version: found by its own names and its own
+            # build number (19045 for 22H2), not by those of its neighbours.
             name = own.name if own else row["label"]
-            words.append("base media rtm")
+            words = [row["kb"], row["label"], row["released"] or "", "base media rtm",
+                     str(own.build if own else row["line"])]
+            words += [own.name, *own.aliases] if own else []
         elif own and own.catalog_title and len(family) > 1:  # server-only update
             name = own.name
             words.append(f"{row['line']}.{row['ubr']}")
@@ -357,12 +361,10 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
 
 
 def span_as_dict(cfg: Config, span: Span) -> dict:
-    first, last = (u.build if u.ubr is not None else builds(cfg, u)[0]
-                   for u in (span.first, span.last))
     return {
         "edition": span.edition,
-        "from": first,
-        "to": last,
+        "from": label(cfg, span.first),
+        "to": label(cfg, span.last),
         "released_from": span.first.released,
         "released_to": span.last.released,
         "updates": span.updates,
@@ -389,6 +391,11 @@ def builds(cfg: Config, update: Update) -> list[str]:
         if not e.catalog_title and e.released and e.released <= update.released
     }
     return [f"{n}.{update.ubr}" for n in sorted(numbers)]
+
+
+def label(cfg: Config, update: Update) -> str:
+    """The build an update is listed under: '19041.5965', or '19045 (RTM)' for a release."""
+    return update.build if update.ubr is not None else builds(cfg, update)[0]
 
 
 def latest(updates: list[Update]) -> list[Update]:
@@ -467,26 +474,41 @@ def export(cfg: Config, db: DB, updates: list[Update], fmt: str) -> str:
 def pull(
     cfg: Config, db: DB, update: Update, out_dir: Path,
     modules: list[str] | None = None, with_pdb: bool = False,
+    problems: list[str] | None = None,
 ) -> list[Path]:
-    """Download the update's binaries (and PDBs) into *out_dir*."""
+    """Download the update's binaries (and PDBs) into *out_dir*.
+
+    A file that cannot be had does not stop the others: it is added to
+    *problems* as "name: reason".
+    """
     store = Store(cfg.cache_dir, cfg.cache_limit_gb)
     out_dir.mkdir(parents=True, exist_ok=True)
+    problems = [] if problems is None else problems
     written = []
     for view in details(cfg, db, update):
         if (modules and not any(m in view.module for m in modules)) or not view.sha256:
             continue
         binary = db.binary(view.sha256)
         if binary["timestamp"] is None or binary["image_size"] is None:
+            problems.append(f"{view.module}: {view.detail or 'not on the symbol server'}")
             continue
-        source = store.pe(view.module, binary["timestamp"], binary["image_size"])
+        try:
+            source = store.pe(view.module, binary["timestamp"], binary["image_size"])
+        except (NotAvailable, OSError) as exc:
+            problems.append(f"{view.module}: {exc}")
+            continue
         stem, _, ext = view.module.rpartition(".")
         dest = out_dir / f"{stem}_{view.version or view.sha256[:12]}.{ext}"
         shutil.copyfile(source, dest)
         written.append(dest)
         if with_pdb:
-            name, guid, age = PE(source.read_bytes()).pdb_reference()
+            try:
+                pdb_source = store.pdb(*PE(source.read_bytes()).pdb_reference())
+            except (NotAvailable, OSError, ValueError) as exc:
+                problems.append(f"the PDB of {view.module}: {exc}")
+                continue
             pdb_dest = dest.with_suffix(".pdb")
-            shutil.copyfile(store.pdb(name, guid, age), pdb_dest)
+            shutil.copyfile(pdb_source, pdb_dest)
             written.append(pdb_dest)
     store.trim()
     return written

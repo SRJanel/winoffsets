@@ -113,6 +113,7 @@ coverage per module.
 winoffsets 19045.5965           everything tracked for that build
 winoffsets KB5060533            same, by KB number
 winoffsets 20348 latest         newest update of a Windows version
+winoffsets 19045 rtm            a Windows version as first released
 winoffsets                      the TUI
 ```
 

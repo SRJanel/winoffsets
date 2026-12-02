@@ -132,8 +132,19 @@ class BrowseTests(Fixture):
         self.assertEqual([u.kb for u in self.find("19045.900")], ["KB3"])
         self.assertEqual([u.kb for u in self.find("19041.900")], ["KB3"])
         self.assertEqual([u.kb for u in self.find("2020-09")], ["KB1"])
-        self.assertEqual(len(self.find("22h2")), 4)  # every update of the shared line
+        self.assertEqual([u.kb for u in self.find("22h2")], ["KB3", "KB2", "KB1"])  # the shared line
         self.assertEqual(self.find("19041 nothing-matches"), [])
+
+    def test_the_release_of_a_version_is_found_by_its_own_number_and_name(self):
+        later = self.db.upsert_update(19041, None, "BASE", "22H2", "2021-01-15")
+        self.db.link(later, "demo.dll", "b" * 64)
+        self.db.conn.commit()
+        label = lambda text: [browse.label(self.cfg, u) for u in self.find(text)]  # noqa: E731
+        self.assertEqual(label("rtm"), ["19045 (RTM)", "19041 (RTM)"])
+        self.assertEqual(label("19045 rtm"), ["19045 (RTM)"])
+        self.assertEqual(label("19041 rtm"), ["19041 (RTM)"])  # the release of 2004 alone
+        self.assertEqual(label("22h2 rtm"), ["19045 (RTM)"])
+        self.assertEqual(label("windows 10 2004 rtm"), ["19041 (RTM)"])
 
     def test_newest_first_and_media_last(self):
         self.assertEqual([u.kb for u in self.find("")], ["KB3", "KB2", "KB1", "BASE"])
@@ -460,8 +471,11 @@ class CommandLineTests(Fixture):
         db.conn.commit()
         db.close()
         _, out, _ = self.run_cli("19041", "rtm", "--offline")
-        self.assertTrue(out.startswith("19041 (RTM)  BASE "))
-        self.assertIn("demo.dll  10.0.19041.1  [not resolved yet: run 'update 19041']", out)
+        self.assertEqual(out.splitlines()[0], "19041 (RTM)  BASE  Windows 10 2004")  # it has no date
+        # What it says to run resolves that release, not every update of 19041.
+        self.assertIn("demo.dll  10.0.19041.1  [not resolved yet: run 'update 19041 rtm']", out)
+        self.assertEqual(self.run_cli("search", "19041", "rtm")[1].split()[:3],
+                         ["19041", "(RTM)", "BASE"])
         _, out, _ = self.run_cli("19045.900")
         self.assertIn("demo.dll  10.0.19041.900  [read from a twin file with another version "
                       "number]", out)
@@ -492,6 +506,22 @@ class CommandLineTests(Fixture):
             "_S.Member": {"value": "0x8", "kind": "field", "source": "pdb"}})
         self.assertEqual((module["version"], module["shipped_by_this_update"], module["sha256"]),
                          ("10.0.19041.900", True, "c" * 64))
+
+    def test_a_name_that_is_not_tracked_is_an_error_in_json_too(self):
+        for more in (["-n", "nosuchname"], ["-m", "nosuchmodule"]):
+            code, out, err = self.run_cli("19045.900", "--json", *more)
+            self.assertEqual((code, out), (1, ""), more)
+            self.assertIn("What is tracked is listed in offsets.toml", err)
+
+    def test_an_empty_database_is_said_to_be_empty(self):
+        empty = Path(self.tmp.name) / "elsewhere"
+        empty.mkdir()
+        (empty / "offsets.toml").write_text(CONFIG)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["-c", str(empty / "offsets.toml"), "19045.900"])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertIn(f"The database {empty / 'winoffsets.db'} holds no update.", err.getvalue())
 
     def test_a_file_from_an_earlier_update_says_where_it_comes_from(self):
         _, out, _ = self.run_cli("19041.700")
@@ -596,11 +626,25 @@ class CommandLineTests(Fixture):
         self.assertEqual((out_dir / "demo_10.0.19041.900.pdb").read_bytes(), symbols)
 
     def test_pull_of_a_module_that_is_not_tracked_says_so(self):
-        self.cached()
         code, out, err = self.run_cli("pull", "KB3", "-m", "nosuch",
                                       "-o", str(Path(self.tmp.name) / "pulled"))
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("Nothing to download", err)
+        self.assertEqual((code, out), (1, ""))  # and no cache folder was needed for that
+        self.assertEqual(err, "Nothing to download: no tracked module matches.\n")
+
+    def test_pull_writes_what_it_can_and_names_what_it_could_not_get(self):
+        image, _ = self.cached()
+        (self.cfg.cache_dir / "demo.pdb" / (self.GUID + "1") / "demo.pdb").unlink()
+        out_dir = Path(self.tmp.name) / "pulled"
+        gone = unittest.mock.patch.object(
+            tui.browse.Store, "_download",
+            side_effect=browse.NotAvailable("not on the symbol server"))
+        with gone:
+            code, out, err = self.run_cli("pull", "KB3", "--pdb", "-o", str(out_dir))
+            self.assertEqual((code, out), (0, f"{out_dir / 'demo_10.0.19041.900.dll'}\n"))
+            self.assertEqual(err, "Not downloaded: the PDB of demo.dll: not on the symbol server\n")
+            code, out, err = self.run_cli("pull", "KB1", "-o", str(out_dir))  # not in the cache
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(err, "Not downloaded: demo.dll: not on the symbol server\n")
 
     def test_update_alone_does_everything_then_prints_the_status(self):
         with unittest.mock.patch.object(cli.sync, "everything") as everything:
@@ -652,6 +696,9 @@ class CommandLineTests(Fixture):
             self.assertIn(hashlib.sha256((out_dir / "offsets.json").read_bytes()).hexdigest(),
                           manifest)
         self.assertTrue((out_dir / "edrsandblast" / "NtoskrnlOffsets.csv").is_file())
+        with unittest.mock.patch("subprocess.run", side_effect=FileNotFoundError("git")):
+            self.run_cli("publish", "-o", str(out_dir))  # no git on this machine
+        self.assertIn(", code unknown\n", (out_dir / "MANIFEST.txt").read_text())
 
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
@@ -851,6 +898,22 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(hint.render()),
                              "0x8 may not be copied: install wl-clipboard or xclip")
             self.assertTrue(hint.has_class("unsure"))
+
+    async def test_export_names_the_file_after_the_build_and_reports_a_failure(self):
+        async with self.opened() as (app, pilot):
+            with contextlib.chdir(self.tmp.name):
+                await pilot.press("e")
+                await pilot.pause()
+                self.assertEqual(app.told, ("Wrote offsets_19041.900_KB3.json", "ok"))
+                written = json.loads(Path("offsets_19041.900_KB3.json").read_text())
+                self.assertEqual(written["kb"], "KB3")
+                refused = PermissionError(13, "Permission denied")
+                with unittest.mock.patch.object(Path, "write_text", side_effect=refused):
+                    await pilot.press("e")
+                    await pilot.pause()
+            self.assertEqual(app.told, ("Export failed: [Errno 13] Permission denied", "error"))
+            self.assertTrue(app.is_running)
+            self.assertEqual(app.stem(browse.search(app.all_updates, "rtm")[0]), "19041_BASE")
 
     async def test_shift_keys_are_spelled_out_and_the_long_action_is_announced(self):
         async with self.opened(122) as (app, _):

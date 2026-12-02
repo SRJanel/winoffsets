@@ -315,7 +315,7 @@ class Tui(App):
                 # numbers: the row shows the one that was typed.
                 names = browse.builds(self.cfg, u)
                 build = next((b for b in names if any(t in b for t in terms)),
-                             names[0] if u.ubr is None else u.build)
+                             browse.label(self.cfg, u))
                 self.shown_as[str(u.id)] = build
                 number, _, rest = build.partition(" ")
                 cells = [
@@ -479,12 +479,20 @@ class Tui(App):
     def action_stop(self) -> None:
         self.exit()
 
+    def stem(self, update: browse.Update) -> str:
+        """What the files written for an update are named after: '19045_KB5060533'."""
+        return f"{browse.label(self.cfg, update).split(' ')[0]}_{update.kb.split(',')[0]}"
+
     def action_export(self) -> None:
         if self.current is None:
             return
-        path = Path(f"offsets_{self.current.build.split(' ')[0]}_{self.current.kb.split(',')[0]}.json")
+        path = Path(f"offsets_{self.stem(self.current)}.json")
         data = browse.update_as_dict(self.cfg, self.db, self.current)
-        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        try:
+            path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        except OSError as exc:
+            self.say(f"Export failed: {exc}", "error")
+            return
         self.say(f"Wrote {path}", "ok")
 
     def action_pull(self, with_pdb: bool) -> None:
@@ -515,9 +523,13 @@ class Tui(App):
         db = DB(self.cfg.db_path)
         kind = "ok"
         try:
-            out = Path("pulled") / f"{update.build.split(' ')[0]}_{update.kb.split(',')[0]}"
-            files = browse.pull(self.cfg, db, update, out, with_pdb=with_pdb)
+            out = Path("pulled") / self.stem(update)
+            problems: list[str] = []
+            files = browse.pull(self.cfg, db, update, out, with_pdb=with_pdb, problems=problems)
             message = f"{len(files)} files in {out}/"
+            if problems:
+                message += f"; not downloaded: {'; '.join(problems)}"
+                kind = "ok" if files else "error"
         except Exception as exc:
             message, kind = f"Pull failed: {exc}", "error"
         finally:

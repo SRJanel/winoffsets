@@ -19,8 +19,13 @@ from .config import Config, load
 from .db import DB
 
 
-def _pick(updates: list[browse.Update], query: str) -> browse.Update | None:
+def _pick(cfg: Config, updates: list[browse.Update], query: str) -> browse.Update | None:
     """The single update matching *query*, or None after listing the candidates."""
+    if not updates:
+        print(f"The database {cfg.db_path} holds no update. The one that comes with the "
+              "repository is next to its offsets.toml; 'winoffsets update' fills a new one.",
+              file=sys.stderr)
+        return None
     words = query.split()
     if "latest" in (w.lower() for w in words):  # "20348 latest": the newest match
         rest = " ".join(w for w in words if w.lower() != "latest")
@@ -37,21 +42,26 @@ def _pick(updates: list[browse.Update], query: str) -> browse.Update | None:
     else:
         print(f"'{query}' matches {len(matches)} updates. Add the number after the dot, "
               "a KB number, or the word latest:", file=sys.stderr)
-        _table(matches[:15], sys.stderr)
+        _table(cfg, matches[:15], sys.stderr)
     return None
 
 
-def _table(updates: list[browse.Update], out=None) -> None:
+def _table(cfg: Config, updates: list[browse.Update], out=None) -> None:
     for u in updates:
-        print(f"{u.build:<18} {u.released:<11} {u.kb:<10} {u.edition}", file=out or sys.stdout)
+        print(f"{browse.label(cfg, u):<18} {u.released:<11} {u.kb:<10} {u.edition}",
+              file=out or sys.stdout)
 
 
 def cmd_publish(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     import subprocess
 
-    commit = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=cfg.root
-    ).stdout.strip() or "unknown"
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=cfg.root
+        ).stdout.strip()
+    except OSError:  # no git here
+        commit = ""
+    commit = commit or "unknown"
     out = publish.publish(cfg, db, Path(args.out), commit)
     print(f"Wrote offsets.csv, offsets.json and MANIFEST.txt to {out}/")
     return 0
@@ -74,7 +84,7 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         if not chosen:
             print(f"No update matches '{query}'.", file=sys.stderr)
             return 1
-        _table(sorted(chosen, key=lambda u: (u.line, u.ubr or 0)))
+        _table(cfg, sorted(chosen, key=lambda u: (u.line, u.ubr or 0)))
         print(f"{len(chosen)} update(s) up to date, {sum(tally.values())} binaries resolved now.")
         return 0
     sync.everything(cfg, db, retry=args.retry, workers=args.workers,
@@ -112,12 +122,12 @@ def cmd_status(cfg: Config, db: DB, args: argparse.Namespace) -> int:
 
 
 def cmd_search(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    _table(browse.search(browse.list_updates(cfg, db), " ".join(args.terms)))
+    _table(cfg, browse.search(browse.list_updates(cfg, db), " ".join(args.terms)))
     return 0
 
 
 def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    update = _pick(browse.list_updates(cfg, db), " ".join(args.query))
+    update = _pick(cfg, browse.list_updates(cfg, db), " ".join(args.query))
     if update is None:
         return 1
     views = browse.details(cfg, db, update)
@@ -137,10 +147,19 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     for v in views:
         v.offsets[:] = [o for o in v.offsets
                         if not names or any(n in o["name"].lower() for n in names)]
+    shown = [v for v in views if v.offsets or not names]
+    untracked = None if shown else (
+        (f"No tracked module matches {', '.join(args.module)}." if not views
+         else f"No tracked name contains {' or '.join(args.name)}.")
+        + " What is tracked is listed in offsets.toml: add the module or the name there "
+          "and run this again.")
     if args.json:
+        if untracked:
+            print(untracked, file=sys.stderr)
+            return 1
         data = browse.update_as_dict(cfg, db, update)
         if modules or names:
-            keep = {v.module: {o["name"] for o in v.offsets} for v in views}
+            keep = {v.module: {o["name"] for o in v.offsets} for v in shown}
             data["modules"] = {
                 m: {**d, "offsets": {k: o for k, o in d["offsets"].items() if k in keep[m]}}
                 for m, d in data["modules"].items() if m in keep
@@ -149,26 +168,24 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         return 0
     same = browse.builds(cfg, update)
     asked = next((b for b in same if b in args.query), same[-1])
-    print(f"{asked}  {update.kb}  {update.released}  {update.edition}")
+    # Installation media read from an ISO has no date.
+    print("  ".join(part for part in (asked, update.kb, update.released, update.edition) if part))
     if len(same) > 1:
         print(f"Same update and files: {', '.join(b for b in same if b != asked)} "
               f"(file versions say {update.line})")
-    shown = [v for v in views if v.offsets or not names]
-    if not shown:
-        what = (f"No tracked module matches {', '.join(args.module)}." if not views
-                else f"No tracked name contains {' or '.join(args.name)}.")
-        print(f"\n{what} What is tracked is listed in offsets.toml: add the module or "
-              "the name there and run this again.", file=sys.stderr)
+    if untracked:
+        print(f"\n{untracked}", file=sys.stderr)
         return 1
+    # What to type to resolve this update alone: a release is asked by its number and "rtm".
+    again = update.build if update.ubr is not None else f"{same[0].split()[0]} rtm"
     for view in shown:
         note = (f"  [this update does not replace it; file from {view.carried_from}]"
                 if view.carried_from else "")
         state = "" if view.state == "ok" else f"  [{view.state}: {view.detail}]"
         if view.state == "new":
-            state = f"  [not resolved yet: run 'update {update.build.split()[0]}']"
+            state = f"  [not resolved yet: run 'update {again}']"
         elif view.stale:
-            state = ("  [offsets.toml changed since these were resolved: "
-                     f"run 'update {update.build.split()[0]}']")
+            state = f"  [offsets.toml changed since these were resolved: run 'update {again}']"
         elif view.state == "ok" and view.verified == 0:
             state = "  [read from a twin file with another version number]"
         print(f"\n{view.module}  {view.version or '(version not in the index)'}{note}{state}")
@@ -223,16 +240,18 @@ def cmd_history(cfg: Config, db: DB, args: argparse.Namespace) -> int:
 
 
 def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    update = _pick(browse.list_updates(cfg, db), " ".join(args.query))
+    update = _pick(cfg, browse.list_updates(cfg, db), " ".join(args.query))
     if update is None:
         return 1
     modules = [m.lower() for m in args.module] or None
-    files = browse.pull(cfg, db, update, Path(args.out), modules, args.pdb)
+    problems: list[str] = []
+    files = browse.pull(cfg, db, update, Path(args.out), modules, args.pdb, problems)
     for path in files:
         print(path)
-    if not files:
-        print("Nothing to download: no tracked module matches, or the file is not on the "
-              "symbol server.", file=sys.stderr)
+    for problem in problems:
+        print(f"Not downloaded: {problem}", file=sys.stderr)
+    if not files and not problems:
+        print("Nothing to download: no tracked module matches.", file=sys.stderr)
     return 0 if files else 1
 
 
@@ -247,7 +266,8 @@ def cmd_export(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         return 0
     text = browse.export(cfg, db, updates, args.format)
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        # As it is: the rows of a CSV end the way the csv module writes them.
+        Path(args.out).write_text(text, encoding="utf-8", newline="")
         print(f"Wrote {len(updates)} updates to {args.out}")
     else:
         sys.stdout.write(text)

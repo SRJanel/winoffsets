@@ -211,8 +211,9 @@ def publish(cfg: Config, db: DB, out_dir: Path, commit: str = "unknown") -> Path
     updates = browse.list_updates(cfg, db)
     csv_text = browse.export(cfg, db, updates, "csv")
     json_text = browse.export(cfg, db, updates, "json")
-    (out_dir / "offsets.csv").write_text(csv_text, encoding="utf-8")
-    (out_dir / "offsets.json").write_text(json_text, encoding="utf-8")
+    # Written as they are, on any system: the checksums below are those of these bytes.
+    (out_dir / "offsets.csv").write_text(csv_text, encoding="utf-8", newline="")
+    (out_dir / "offsets.json").write_text(json_text, encoding="utf-8", newline="")
     edr.write(cfg, db, updates, out_dir / "edrsandblast")
 
     rows = list(csv.DictReader(io.StringIO(csv_text)))
