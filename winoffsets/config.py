@@ -50,6 +50,12 @@ class Module:
     scans: tuple[Scan, ...]
     digest: str  # changes whenever this module's wanted offsets change
 
+    @property
+    def names(self) -> list[str]:
+        """Every name tracked for this module: symbols, structure members, patterns."""
+        return list(dict.fromkeys(
+            [s.name for s in self.symbols] + list(self.fields) + [s.name for s in self.scans]))
+
 
 @dataclass(frozen=True)
 class Config:

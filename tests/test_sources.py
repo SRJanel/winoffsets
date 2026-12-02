@@ -352,14 +352,85 @@ class CatalogSyncTests(Catalog):
         self.assertEqual(said[-1],
                          "  Windows Server 2022: 7z is not installed, the update packages are not read")
         self.assertEqual((self.downloaded, self.read), ([], []))
+        self.assertEqual(self.db.updates(), [])  # nothing was learnt: nothing is listed
+
+    def test_packages_that_all_fail_stop_being_downloaded(self):
+        self.web.pages[catalog.HISTORY_URL] = "<table>" + "".join(
+            f"<tr><td>2021-09-{day:02}</td><td>20348.{day}</td><td>KB{day}</td></tr>"
+            for day in range(1, 7)) + "</table>"
+        self.packages = {f"KB{day}": OSError(f"7z could not read KB{day}.msu") for day in range(1, 7)}
+        said = self.sync()
+        self.assertEqual([kb for kb, _ in self.read], ["KB1", "KB2", "KB3"])
+        self.assertEqual(said[-1], "  Windows Server 2022: three packages in a row could not be "
+                                   "read, the others are left for a later run")
+        self.read.clear()
+        self.packages["KB2"] = {}  # one that can be read in between: the count starts again
+        self.sync()
+        self.assertEqual([kb for kb, _ in self.read], ["KB1", "KB2", "KB3", "KB4", "KB5"])
 
     def test_a_history_page_that_cannot_be_fetched_is_reported(self):
         self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
         self.assertEqual(self.sync(), ["  Windows Server 2022: no route to host"])
 
 
+class UnreadPackageTests(Server):
+    """A Server update whose package was not read: nothing is known of what it ships."""
+
+    def setUp(self):
+        super().setUp()
+        digest = self.cfg.modules["demo.dll"].digest
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.20348.230", 1, 1, 1)
+        first = self.db.upsert_update(20348, 230, "KB5005575", "server-2022", "2021-09-14")
+        self.db.link(first, "demo.dll", "a" * 64)
+        self.db.save_result("a" * 64, "ok", None, digest, None,
+                            [("Plain", "symbol", 0x10, None, "pdb")])
+        self.db.conn.executemany("INSERT INTO package_scans VALUES (?, ?)",
+                                 [(first, "demo.dll"), (first, "other.sys")])
+        # The next update is listed, and its package could not be had.
+        self.later = self.db.upsert_update(20348, 288, "KB5006699", "server-2022", "2021-10-12")
+        self.db.conn.commit()
+
+    def view(self):
+        (update,) = browse.search(browse.list_updates(self.cfg, self.db), "KB5006699")
+        return browse.details(self.cfg, self.db, update)[0]
+
+    def test_the_file_of_the_update_before_is_not_shown_in_its_place(self):
+        view = self.view()
+        self.assertEqual((view.state, view.detail, view.sha256, view.offsets),
+                         ("missing", browse.UNREAD, "", []))
+        updates = browse.list_updates(self.cfg, self.db)
+        self.assertEqual(
+            [(s.updates, s.value, s.why)
+             for s in browse.history(self.cfg, self.db, updates, "demo.dll", ["Plain"])["Plain"]],
+            [(1, 0x10, None), (1, None, browse.UNREAD)])
+        *_, found = browse.lookup(self.cfg, self.db, updates)
+        self.assertEqual([u.kb for u in browse.updates_with(found, updates, ["plain"])],
+                         ["KB5005575"])  # the filter of the TUI follows the same rule
+
+    def test_once_the_package_was_read_a_file_it_does_not_ship_comes_from_before(self):
+        self.db.conn.execute("INSERT INTO package_scans VALUES (?, 'demo.dll')", (self.later,))
+        view = self.view()
+        self.assertEqual((view.state, view.carried_from, view.sha256),
+                         ("ok", "KB5005575 (.230)", "a" * 64))
+
+    def test_it_is_asked_again_when_the_build_is_looked_up(self):
+        (update,) = browse.search(browse.list_updates(self.cfg, self.db), "KB5006699")
+        self.assertTrue(sync.incomplete(self.cfg, self.db, update))
+
+
 class SharedLineTests(Catalog):
     CONFIG = SHARED
+
+    def test_an_update_known_through_the_index_is_listed_once(self):
+        # The same KB was once listed as a Server update, and its package gave nothing.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", "11-24H2", "2024-10-08"),
+                     "demo.dll", "a" * 64)
+        self.db.upsert_update(26100, 2033, "KB5044284", "server-2025", "2024-10-08")
+        self.db.conn.commit()
+        (only,) = browse.search(browse.list_updates(self.cfg, self.db), "KB5044284")
+        self.assertEqual((only.label, only.edition), ("11-24H2", "Windows 11 24H2"))
+        self.assertEqual(browse.details(self.cfg, self.db, only)[0].sha256, "a" * 64)
 
     def test_updates_the_index_already_lists_are_not_read_from_packages(self):
         # KB5044284 came with the index of the client version, files included.

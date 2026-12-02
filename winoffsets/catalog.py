@@ -221,6 +221,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
     if only is not None:
         found = [r for r in found if r.kb in only]
     log(f"  {edition.name}: {len(found)} to read from packages")
+    failed = 0
     for release in found:
         update_id = db.upsert_update(
             edition.line, release.ubr, release.kb, edition.label, release.released
@@ -232,7 +233,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
             continue
         if shutil.which("7z") is None:  # before a package of up to 2 GB is downloaded for nothing
             log(f"  {edition.name}: 7z is not installed, the update packages are not read")
-            db.conn.commit()
+            db.conn.rollback()  # nothing was learnt of this update: it is not listed yet
             return
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -243,9 +244,17 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         except Exception as exc:  # one bad package must not stop the others
             log(f"  {release.kb}: {type(exc).__name__}: {exc}")
             db.conn.commit()
+            failed += 1
+            if failed == 3:
+                # A package that cannot be read is read again at the next run. When
+                # they all fail (a 7z too old for a new format), stop downloading them.
+                log(f"  {edition.name}: three packages in a row could not be read, "
+                    "the others are left for a later run")
+                return
             continue
         finally:
             shutil.rmtree(work, ignore_errors=True)
+        failed = 0
         problems = []
         try:
             for module, (version, payload) in sorted(files.items()):

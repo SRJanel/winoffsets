@@ -98,8 +98,7 @@ def cmd_status(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     print("binaries: " + ", ".join(
         f"{v} {k[9:].replace('_', ' ')}" for k, v in states.items() if k.startswith("binaries_")))
     for module in cfg.modules.values():
-        wanted = [s.name for s in module.symbols] + list(module.fields)
-        wanted += [s.name for s in module.scans if s.name not in wanted]
+        wanted = module.names
         total = db.conn.execute(
             "SELECT COUNT(*) FROM binaries WHERE module = ? AND state = 'ok'", (module.name,)
         ).fetchone()[0]
@@ -144,10 +143,15 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     modules = [m.lower() for m in args.module]
     names = [n.lower() for n in args.name]
     views = [v for v in views if not modules or any(m in v.module for m in modules)]
+    # A name that is tracked and has no value in this build is not "not tracked":
+    # its module is shown, with the reason or with the name marked as absent.
+    absent: dict[str, list[str]] = {}
     for v in views:
+        asked = [t for t in cfg.modules[v.module].names if any(n in t.lower() for n in names)]
         v.offsets[:] = [o for o in v.offsets
                         if not names or any(n in o["name"].lower() for n in names)]
-    shown = [v for v in views if v.offsets or not names]
+        absent[v.module] = [t for t in asked if t not in {o["name"] for o in v.offsets}]
+    shown = [v for v in views if v.offsets or not names or absent[v.module]]
     untracked = None if shown else (
         (f"No tracked module matches {', '.join(args.module)}." if not views
          else f"No tracked name contains {' or '.join(args.name)}.")
@@ -188,16 +192,27 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             state = f"  [offsets.toml changed since these were resolved: run 'update {again}']"
         elif view.state == "ok" and view.verified == 0:
             state = "  [read from a twin file with another version number]"
+        if view.state == "missing":  # no file at all: the reason is all there is to say
+            print(f"\n{view.module}  [{view.detail}]")
+            continue
         print(f"\n{view.module}  {view.version or '(version not in the index)'}{note}{state}")
         for o in view.offsets:
             bits = f"  bits {o['bits']}" if o["bits"] else ""
             source = "pattern" if o["source"] == "scan" else o["source"]
             print(f"  {o['name']:<44} 0x{o['value']:<10X} {source}{bits}")
+        if view.state == "ok" and not view.stale:
+            for name in absent[view.module]:
+                print(f"  {name:<44} {'-':<12} not in this file")
     return 0
 
 
 def cmd_history(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    wanted = browse.tracked(cfg, args.name, [m.lower() for m in args.module])
+    modules = [m.lower() for m in args.module]
+    if modules and not any(m in name for name in cfg.modules for m in modules):
+        print(f"No tracked module matches {', '.join(args.module)}. What is tracked is "
+              "listed in offsets.toml.", file=sys.stderr)
+        return 1
+    wanted = browse.tracked(cfg, args.name, modules)
     if not wanted:
         print(f"No tracked name contains {args.name}. What is tracked is listed in "
               "offsets.toml: add the name there and run 'winoffsets update'.", file=sys.stderr)
@@ -252,7 +267,7 @@ def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         print(f"Not downloaded: {problem}", file=sys.stderr)
     if not files and not problems:
         print("Nothing to download: no tracked module matches.", file=sys.stderr)
-    return 0 if files else 1
+    return 0 if files and not problems else 1  # 1 as soon as something asked for is missing
 
 
 def cmd_export(cfg: Config, db: DB, args: argparse.Namespace) -> int:
@@ -362,15 +377,20 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     # What comes before the command: -c and -h are ours, any other option is
     # one of the command's that was typed first.
+    takes_a_value = {name for command in sub.choices.values() for action in command._actions
+                     if action.nargs != 0 for name in action.option_strings}
     ours, early, at = [], [], 0
     while at < len(argv) and argv[at].startswith("-"):
         if argv[at] in ("-c", "--config"):
             ours += argv[at : at + 2]
             at += 2
-        else:
-            (ours if argv[at].startswith(("-c", "--config=", "-h", "--help")) else early).append(
-                argv[at])
+        elif argv[at].startswith(("-c", "--config=", "-h", "--help")):
+            ours.append(argv[at])
             at += 1
+        else:
+            width = 2 if argv[at] in takes_a_value else 1
+            early += argv[at : at + width]
+            at += width
     rest = argv[at:]
     args = parser.parse_args(ours)
     if rest or early:

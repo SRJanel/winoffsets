@@ -301,6 +301,11 @@ class BrowseTests(Fixture):
         self.db.save_result("b" * 64, "ok", None, digest, None, member)
         self.db.save_result("c" * 64, "ok", None, "an older offsets.toml", None, member)
         self.db.upsert_update(22000, 100, "KB9", "none", "2021-10-12")  # ships nothing we track
+        other = self.db.upsert_update(22621, 1, "KB8", "none", "2022-10-12")  # another Windows
+        self.db.link(other, "demo.dll", "b" * 64)
+        self.assertEqual(self.history("_S.Member")[-1], ("22621.1", "22621.1", 1, "0x8"))
+        self.db.conn.execute("DELETE FROM update_files WHERE update_id = ?", (other,))
+        self.db.conn.execute("DELETE FROM updates WHERE id = ?", (other,))
         self.assertEqual(self.history("Plain"), [
             ("19041 (RTM)", "19041 (RTM)", 1, "not on the symbol server"),
             ("19041.500", "19041.700", 2, "not in the PDB of these builds"),
@@ -309,6 +314,20 @@ class BrowseTests(Fixture):
             ("22000.100", "22000.100", 1, "no file known for these builds"),
         ])
         self.assertEqual(self.history("_S.Member")[1], ("19041.500", "19041.900", 3, "0x8"))
+
+    def test_history_does_not_blame_the_pdb_alone_for_a_name_a_pattern_locates(self):
+        path = Path(self.tmp.name) / "offsets.toml"
+        scans = "".join(f'\n[[modules."Demo.dll".scan]]\nname = "{name}"\npattern = "48 8D 0D"\n'
+                        for name in ("Plain", "OnlyLocated"))
+        path.write_text(CONFIG + scans)
+        cfg = load(path)
+        for sha in "bc":
+            self.db.save_result(sha * 64, "ok", None, cfg.modules["demo.dll"].digest, None, [])
+        why = lambda name: browse.history(  # noqa: E731
+            cfg, self.db, self.find("kb3"), "demo.dll", [name])[name][0].why
+        self.assertEqual(why("Plain"), "neither in the PDB nor located by a pattern in these builds")
+        self.assertEqual(why("OnlyLocated"), "no pattern located it in these builds")
+        self.assertEqual(why("_S.Member"), "not in the PDB of these builds")
 
     def test_the_release_of_a_later_version_is_placed_at_its_date_among_the_updates(self):
         later = self.db.upsert_update(19041, None, "BASE", "22H2", "2021-01-15")
@@ -502,6 +521,9 @@ class CommandLineTests(Fixture):
         code, out, err = self.run_cli("history", "nosuchname")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("No tracked name contains nosuchname.", err)
+        code, _, err = self.run_cli("history", "plain", "-m", "typo")  # the name is tracked
+        self.assertEqual(code, 1)
+        self.assertIn("No tracked module matches typo.", err)
         self.assertEqual(self.run_cli("history", "plain", "kb999"),
                          (1, "", "No update matches 'kb999'.\n"))
 
@@ -511,6 +533,9 @@ class CommandLineTests(Fixture):
         self.assertEqual(self.run_cli("-n", "member", "19041", "latest"), expected)
         self.assertEqual(self.run_cli("show", "-n", "member", "19041", "latest"), expected)
         self.assertIn("incomplete", self.run_cli("-v", "status")[1])
+        # An option with its value before the command does not hide the command.
+        self.assertEqual(self.run_cli("-m", "demo", "history", "plain"),
+                         self.run_cli("history", "plain", "-m", "demo"))
 
     def test_nothing_matching_says_so(self):
         self.assertEqual(self.run_cli("kb999"), (1, "", "No update matches 'kb999'.\n"))
@@ -558,6 +583,37 @@ class CommandLineTests(Fixture):
             "_S.Member": {"value": "0x8", "kind": "field", "source": "pdb"}})
         self.assertEqual((module["version"], module["shipped_by_this_update"], module["sha256"]),
                          ("10.0.19041.900", True, "c" * 64))
+
+    def test_a_tracked_name_without_a_value_in_this_build_is_shown_as_absent(self):
+        code, out, err = self.run_cli("19045.900", "-n", "stored")  # tracked, in no PDB so far
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-2:], [
+            "demo.dll  10.0.19041.900", f"  {'Stored':<44} {'-':<12} not in this file"])
+        _, out, _ = self.run_cli("19045.900", "-n", "stored", "--json")
+        self.assertEqual(json.loads(out)["modules"]["demo.dll"]["offsets"], {})
+
+    def test_a_tracked_name_in_a_file_that_could_not_be_had_shows_the_reason(self):
+        db = cli.DB(self.cfg.db_path)
+        db.conn.execute("DELETE FROM offsets WHERE sha256 = ?", ("c" * 64,))  # never resolved
+        db.save_result("c" * 64, "unavailable", "not on the symbol server",
+                       self.cfg.modules["demo.dll"].digest, None, [])
+        db.close()
+        code, out, err = self.run_cli("19045.900", "-n", "plain", "--offline")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-1],
+                         "demo.dll  10.0.19041.900  [unavailable: not on the symbol server]")
+        code, out, _ = self.run_cli("19045.900", "-n", "plain", "--offline", "--json")
+        self.assertEqual((code, json.loads(out)["modules"]["demo.dll"]["state"]),
+                         (0, "unavailable"))
+
+    def test_a_module_without_any_file_gives_its_reason_and_nothing_else(self):
+        db = cli.DB(self.cfg.db_path)
+        db.upsert_update(22000, 100, "KB9", "none", "2021-10-12")  # ships nothing we track
+        db.conn.commit()
+        db.close()
+        _, out, _ = self.run_cli("22000.100", "--offline")
+        self.assertEqual(out.splitlines()[-1], "demo.dll  [no file known: not shipped by this or "
+                         "an earlier update, and the release media is not indexed]")
 
     def test_a_name_that_is_not_tracked_is_an_error_in_json_too(self):
         for more in (["-n", "nosuchname"], ["-m", "nosuchmodule"]):
@@ -692,7 +748,8 @@ class CommandLineTests(Fixture):
             side_effect=browse.NotAvailable("not on the symbol server"))
         with gone:
             code, out, err = self.run_cli("pull", "KB3", "--pdb", "-o", str(out_dir))
-            self.assertEqual((code, out), (0, f"{out_dir / 'demo_10.0.19041.900.dll'}\n"))
+            # The file is written, and the status says that not everything asked for is there.
+            self.assertEqual((code, out), (1, f"{out_dir / 'demo_10.0.19041.900.dll'}\n"))
             self.assertEqual(err, "Not downloaded: the PDB of demo.dll: not on the symbol server\n")
             code, out, err = self.run_cli("pull", "KB1", "-o", str(out_dir))  # not in the cache
             self.assertEqual((code, out), (1, ""))
@@ -950,6 +1007,17 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(hint.render()),
                              "0x8 may not be copied: install wl-clipboard or xclip")
             self.assertTrue(hint.has_class("unsure"))
+
+    async def test_a_reload_drops_what_was_being_read_from_the_list_of_before(self):
+        async with self.opened() as (app, pilot):
+            stale = iter([None, None, "what the list held before"])
+            app.reading = stale
+            app.reload()
+            self.assertIsNone(app.reading)
+            app.read_on(stale)  # its timer fires after the reload: it must change nothing
+            self.assertIsNone(app.lookup)
+            await self.settled(app, pilot)
+            self.assertIsInstance(app.lookup, browse.Lookup)
 
     async def test_export_names_the_file_after_the_build_and_reports_a_failure(self):
         async with self.opened() as (app, pilot):

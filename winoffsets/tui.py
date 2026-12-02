@@ -249,7 +249,8 @@ class Tui(App):
     def reload(self) -> None:
         self.all_updates = browse.list_updates(self.cfg, self.db)
         self.stats = browse.stats(self.cfg, self.db, brief=True)
-        self.lookup = self.listed = None
+        # What was being read was read from the list of before: it is dropped.
+        self.lookup = self.listed = self.reading = None
         table = self.query_one("#updates", DataTable)
         table.clear(columns=True)
         # Widths are those of the whole list, so that typing a search moves nothing.

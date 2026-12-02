@@ -515,8 +515,8 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 - Server 23H2 has no installation ISO configured, so on its first updates the
   files that had never been serviced are missing. Windows 11 26H1 has the
   same hole for `fltmgr.sys` on its first three updates.
-- KB3176929 (14393.10) and KB5005104 (20348.202) have no x64 package in the
-  Update Catalog.
+- KB5005104 (20348.202) has no x64 package in the Update Catalog. The build
+  is listed without values: what it ships is not known.
 - Six Server kernels (five on 23H2, one on 2022) have the version the update
   package announces and another hash, for a reason that is not known. They
   are flagged `verified = 0`.

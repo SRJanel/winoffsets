@@ -101,8 +101,13 @@ def _merge_rereleases(db: DB, updates: list[Update]) -> list[Update]:
     merged: list[Update] = []
     for update in updates:  # sorted, so same-build rows are adjacent
         last = merged[-1] if merged else None
-        if (last and update.ubr is not None and (last.line, last.ubr) == (update.line, update.ubr)
-                and files(last) == files(update)):
+        same = last and update.ubr is not None and (last.line, last.ubr) == (update.line, update.ubr)
+        if same and last.kb == update.kb and not (files(last) and files(update)):
+            # One update known twice: through the index, with its files, and as a
+            # Server update whose package gave nothing. The one with files is it.
+            keep, drop = (update, last) if files(update) else (last, update)
+            merged[-1] = replace(keep, haystack=f"{keep.haystack} | {drop.haystack}")
+        elif same and files(last) == files(update):
             first, second = sorted((last, update), key=lambda u: u.released)
             merged[-1] = replace(
                 first, kb=f"{first.kb}, {second.kb}",
@@ -160,13 +165,37 @@ def search(updates: list[Update], text: str) -> list[Update]:
     return [u for u in updates if all(t in u.haystack for t in wanted)]
 
 
+UNREAD = "the update package was not read: what this update ships is not known"
+
+
+def in_effect(cfg: Config, db: DB, row, modules: list[str]) -> tuple[dict, set[str]]:
+    """The file each module has at an update, and the modules of which nothing is known.
+
+    DB.files_for carries the file of an earlier update over when the update
+    lists none. That is right when the update was looked at and does not ship
+    the module. A Server update is read from its package: until a module was
+    looked for in that package, what the update ships is not known, and the
+    file of an earlier update would be a guess.
+    """
+    files = db.files_for(row, modules)
+    own = cfg.edition(row["label"])
+    if row["ubr"] is None or not (own and own.catalog_title):
+        return files, set()
+    read = {r[0] for r in db.conn.execute(
+        "SELECT module FROM package_scans WHERE update_id = ?", (row["id"],))}
+    unread = {m for m in modules
+              if m not in read and (m not in files or files[m][1] is not None)}
+    return {m: f for m, f in files.items() if m not in unread}, unread
+
+
 def details(cfg: Config, db: DB, update: Update) -> list[ModuleView]:
     row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
-    files = db.files_for(row, list(cfg.modules))
+    files, unread = in_effect(cfg, db, row, list(cfg.modules))
     views = []
     for module in cfg.modules:
         if module not in files:
             reason = (
+                UNREAD if module in unread else
                 "not on this release media" if update.ubr is None else
                 "no file known: not shipped by this or an earlier update, "
                 "and the release media is not indexed"
@@ -242,7 +271,8 @@ def lookup(cfg: Config, db: DB, updates: list[Update]) -> Iterator[Lookup | None
     files, bare = {}, {}
     for update in updates:
         row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
-        own = {module: binary["sha256"] for module, (binary, _) in db.files_for(row, modules).items()}
+        own = {module: binary["sha256"]
+               for module, (binary, _) in in_effect(cfg, db, row, modules)[0].items()}
         files[update.id] = frozenset(own.values())
         bare[update.id] = frozenset(m for m in modules if own.get(m) not in valued)
         yield None
@@ -292,9 +322,7 @@ def tracked(cfg: Config, text: str, modules: list[str] | None = None) -> list[tu
     for module in cfg.modules.values():
         if modules and not any(m in module.name for m in modules):
             continue
-        names = [s.name for s in module.symbols] + list(module.fields)
-        names += [s.name for s in module.scans]
-        found += [(module.name, name) for name in dict.fromkeys(names) if text in name.lower()]
+        found += [(module.name, name) for name in module.names if text in name.lower()]
     return [pair for pair in found if pair[1].lower() == text] or found
 
 
@@ -325,6 +353,8 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
             names: list[str]) -> dict[str, list[Span]]:
     """Where the value of each of *names* changes across *updates*, for one module."""
     digest = cfg.modules[module].digest
+    in_pdb = {s.name for s in cfg.modules[module].symbols} | set(cfg.modules[module].fields)
+    by_pattern = {s.name for s in cfg.modules[module].scans}
     values: dict[str, dict[str, tuple]] = {name: {} for name in names}
     for sha256, name, value, bits, source in db.conn.execute(
         "SELECT o.sha256, o.name, o.value, o.bits, o.source FROM offsets o "
@@ -337,9 +367,11 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
         edition = family_name(cfg, run[0].line)
         for update in run:
             row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
-            binary = db.files_for(row, [module]).get(module, (None, None))[0]
+            files, unread = in_effect(cfg, db, row, [module])
+            binary = files.get(module, (None, None))[0]
+            absent = None
             if binary is None:
-                missing = "no file known for these builds"
+                missing = UNREAD if unread else "no file known for these builds"
             elif binary["state"] == "new":
                 missing = "not resolved yet: run 'winoffsets update'"
             elif binary["state"] != "ok":
@@ -347,10 +379,13 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
             elif binary["digest"] != digest:
                 missing = "resolved before offsets.toml last changed: run 'winoffsets update'"
             else:
-                missing = "not in the PDB of these builds"
+                missing = absent = "not in the PDB of these builds"
             for name in names:
                 found = values[name].get(binary["sha256"]) if binary is not None else None
                 value, bits, source, why = found or (None, None, None, missing)
+                if why is absent and name in by_pattern:  # the PDB is not all there is for it
+                    why = ("neither in the PDB nor located by a pattern in these builds"
+                           if name in in_pdb else "no pattern located it in these builds")
                 last = spans[name][-1] if spans[name] else None
                 if last and last.first.line == update.line and (
                         last.value, last.bits, last.source, last.why) == (value, bits, source, why):
@@ -486,7 +521,10 @@ def pull(
     problems = [] if problems is None else problems
     written = []
     for view in details(cfg, db, update):
-        if (modules and not any(m in view.module for m in modules)) or not view.sha256:
+        if modules and not any(m in view.module for m in modules):
+            continue
+        if not view.sha256:
+            problems.append(f"{view.module}: {view.detail}")
             continue
         binary = db.binary(view.sha256)
         if binary["timestamp"] is None or binary["image_size"] is None:
