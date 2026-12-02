@@ -446,6 +446,9 @@ modules were not compared with outside data, only read again with two other
 PDB parsers, which would catch a parsing bug but not a wrong PDB. Structure
 members outside the kernel were compared for `fltmgr.sys` only.
 
+The comparisons with EDRSandblast and with `llvm-pdbutil` can be run again on
+a sample of files: see [Tests](#tests).
+
 EDRSandblast has 148 file versions that are not in our files. 137 of them
 are the version number of the twin on the symbol server: EDRSandblast names
 a row after the file it downloaded, we name it after the file Winbindex says
@@ -493,8 +496,27 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 ## Tests
 
 ```
-python -m unittest discover tests
+python -m unittest discover tests -v
 ```
+
+`-v` prints the name of each test, which says what it checks. These tests
+need no network (one that tried to use it would fail) and take about 15
+seconds. The PDBs and binaries they read are built by `tests/builders.py`.
+The update packages and installation images are small archives made with
+`7z`, and the tests that need one are skipped when `7z` is not installed.
+
+```
+python -m unittest discover tests/live -v
+```
+
+These read real files from Microsoft's symbol server, about 120 MB on the
+first run, kept in `cache/`. The newest file of each module is resolved again
+and compared with the database. The files of build 19045.3570 are compared
+with the rows EDRSandblast publishes for them, and symbol addresses with what
+`llvm-pdbutil` reads in the same PDBs when it is installed. Run them after a
+change to `pdb.py` or `resolve.py`, and after `winoffsets update`.
+
+Use the Python that has the packages: `.venv/bin/python` after `install.sh`.
 
 ## Credits and licence
 
