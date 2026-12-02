@@ -21,6 +21,13 @@ class PE:
         if data[:2] != b"MZ":
             raise ValueError("not a PE file")
         self.data = data
+        try:
+            self._read_headers()
+        except struct.error:
+            raise ValueError("PE file cut short") from None
+
+    def _read_headers(self) -> None:
+        data = self.data
         pe = struct.unpack_from("<I", data, 0x3C)[0]
         if data[pe : pe + 4] != b"PE\0\0":
             raise ValueError("bad PE signature")
@@ -58,6 +65,12 @@ class PE:
 
     def pdb_reference(self) -> tuple[str, str, int]:
         """Return (pdb_name, GUID as 32 hex digits, age) from the debug directory."""
+        try:
+            return self._pdb_reference()
+        except struct.error:
+            raise ValueError("damaged debug directory") from None
+
+    def _pdb_reference(self) -> tuple[str, str, int]:
         rva, size = struct.unpack_from("<II", self.data, self._data_dirs + 6 * 8)
         start = self.offset_of(rva) if rva else None
         if start is None:
@@ -74,7 +87,13 @@ class PE:
         raise ValueError("no RSDS debug entry")
 
     def file_version(self) -> str | None:
-        """FileVersion from the version resource, e.g. '10.0.20348.2700'."""
+        """FileVersion from the version resource, e.g. '10.0.20348.2700'; None without one."""
+        try:
+            return self._file_version()
+        except struct.error:  # damaged resources
+            return None
+
+    def _file_version(self) -> str | None:
         root_rva = struct.unpack_from("<I", self.data, self._data_dirs + 2 * 8)[0]
         root = self.offset_of(root_rva) if root_rva else None
         if root is None:

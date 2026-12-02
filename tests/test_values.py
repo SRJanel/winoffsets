@@ -134,6 +134,9 @@ class PdbTests(unittest.TestCase):
             path.write_bytes(b"MZ" + b"\0" * 200)
             with self.assertRaisesRegex(ValueError, "not a PDB 7.0 file"):
                 PDB(path)
+            path.write_bytes(builders.MSF_MAGIC + b"\0" * 200)  # the right start, then nothing
+            with self.assertRaisesRegex(ValueError, "damaged PDB: page size 0x0"):
+                PDB(path)
         for streams in ([b""], [b"", b"info", b"", b""]):  # no symbols, no types
             pdb = self.open(builders.msf(streams))
             with self.assertRaisesRegex(ValueError, "no DBI stream"):
@@ -181,6 +184,20 @@ class PeTests(unittest.TestCase):
             PE(b"PA30" + b"\0" * 100)
         with self.assertRaisesRegex(ValueError, "bad PE signature"):
             PE(b"MZ" + b"\0" * 200)
+        for cut in (2, 0x44, 0x90):  # in the first header, in the second, before the sections
+            with self.assertRaisesRegex(ValueError, "PE file cut short"):
+                PE(builders.pe()[:cut])
+
+    def test_damaged_directories_are_said_or_give_nothing(self):
+        image = bytearray(builders.pe(pdb=("demo.pdb", self.GUID, 1), version="10.0.19041.1"))
+        whole = PE(bytes(image))
+        debug, resources = whole.offset_of(0x2000), whole.offset_of(0x3000)
+        image[debug + 24 : debug + 28] = b"\xFF\xFF\xFF\x7F"  # the record is far outside the file
+        with self.assertRaisesRegex(ValueError, "no RSDS debug entry"):
+            PE(bytes(image)).pdb_reference()
+        image[resources + 12 : resources + 16] = b"\xFF\xFF\xFF\xFF"  # 65,535 entries twice
+        image[resources + 20 : resources + 24] = b"\xFF\xFF\xFF\xFF"
+        self.assertIsNone(PE(bytes(image)[: resources + 40]).file_version())
 
 
 CONFIG = """
@@ -366,6 +383,9 @@ class ResolveTests(Resolving):
         result = self.resolved(self.row())
         self.assertEqual((result.state, result.offsets, result.pdb), ("error", [], self.PDB))
         self.assertTrue(result.detail.startswith("PDB: "))
+        self.cache_pdb(builders.MSF_MAGIC + b"\0" * 400)  # the header itself is nonsense
+        result = self.resolved(self.row())
+        self.assertEqual((result.state, result.detail), ("error", "PDB: damaged PDB: page size 0x0"))
 
 
 class ResolveAllTests(Resolving):
@@ -572,6 +592,7 @@ class StoreTests(unittest.TestCase):
             self.web.pages[self.SYMBOLS[:-1] + "_"] = b"MSCF compressed"
             with self.assertRaisesRegex(NotAvailable, "7z is not installed"):
                 self.store.pdb("demo.pdb", self.GUID, 2)
+            self.assertEqual(self.files(), [])  # the compressed file is not left behind
 
     @unittest.skipUnless(shutil.which("7z"), "7z is not installed")
     def test_a_compressed_pdb_is_expanded_with_7z(self):
@@ -594,14 +615,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.locate("demo.dll", 0x5A820AF0, 0x8200), 0xB000)
         # 0x8200 bytes on disk make 0x9000 in memory at least: the sizes nearest to that are
         # asked first, 64 at a time, and the search stops with the group that has the file.
-        self.assertEqual(len(self.web.asked), 64)
         self.assertEqual({method for method, _ in self.web.asked}, {"HEAD"})
-        self.assertLessEqual(max(abs(size - 0x9000) for size in self.sizes_asked()), 32 * 0x1000)
+        self.assertEqual(sorted(self.sizes_asked()), list(range(0x1000, 0x41000, 0x1000)))
         self.web.asked.clear()
         del self.web.pages[there]
         self.assertIsNone(self.store.locate("demo.dll", 0x5A820AF0, 0x8200))
-        self.assertEqual(sorted(self.sizes_asked()),
-                         list(range(0x9000 - 0x40000, 0x9000 + 0x100000, 0x1000)))
+        # Every size up to 1 MB above, and none below one page: there is no such image.
+        self.assertEqual(sorted(self.sizes_asked()), list(range(0x1000, 0x9000 + 0x100000, 0x1000)))
 
     def test_the_search_starts_where_the_previous_file_was_found(self):
         self.store.locate("demo.dll", 0x5A820AF0, 0x8200, hint=0x30000)
@@ -622,6 +642,10 @@ class StoreTests(unittest.TestCase):
         then = time.time() - days * 86400
         os.utime(path, (then, then))
         return path
+
+    def test_trim_of_a_cache_that_was_never_filled_does_nothing(self):
+        self.assertFalse(self.cache.exists())
+        self.store.trim()  # a fresh clone has no cache folder
 
     def test_trim_deletes_the_oldest_files_first_and_stops_at_the_limit(self):
         oldest = self.aged("a.dll/KEY/a.dll", 1000, 3)

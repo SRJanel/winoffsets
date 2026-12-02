@@ -138,34 +138,47 @@ def _register(
     db: DB, store: Store, update_id: int, module: str, version: str, payload: bytes,
     hints: dict[str, int],
 ) -> str:
-    """Identify one extracted file, fetch it from the symbol server, and record it."""
+    """Identify one extracted file, fetch it from the symbol server, and record it.
+
+    Whatever happens, the update keeps a record of the file: one that could
+    not be had is listed as such. Without a record the update would show the
+    file of an earlier update as if it did not replace it. A failure of the
+    network is not an answer and is raised, so that the package is read again.
+    """
+    target = None
     if payload[:2] == b"MZ":
-        pe = PE(payload)
-        timestamp, file_size, image_size = pe.timestamp, len(payload), pe.image_size
-    else:
-        target = delta.target_of(payload)
-        if target is None:
-            # Shipped, but which file it is cannot be told: say so, rather
-            # than let the update show an older file as if nothing changed.
-            key = f"unreadable:{module}:{version}"
-            db.upsert_binary(key, module, version, None, None, None)
-            db.link(update_id, module, key, None, version)
-            return "could not be read from the package"
-        timestamp, file_size = target
-        image_size = store.locate(module, timestamp, file_size, hints.get(module, 0))
-    if image_size is None:
-        # Keep a record so the update shows the module as unavailable.
+        try:
+            target = (PE(payload).timestamp, len(payload), PE(payload).image_size)
+        except ValueError:  # cut short
+            pass
+    elif (found := delta.target_of(payload)) is not None:
+        timestamp, file_size = found
+        target = (timestamp, file_size,
+                  store.locate(module, timestamp, file_size, hints.get(module, 0)))
+    if target is None:  # shipped, but which file it is cannot be told
+        key = f"unreadable:{module}:{version}"
+        db.upsert_binary(key, module, version, None, None, None)
+        db.link(update_id, module, key, None, version)
+        return "could not be read from the package"
+    timestamp, file_size, image_size = target
+
+    def missing(reason: str) -> str:
         key = f"unlocated:{module}:{timestamp:08x}:{file_size}"
         db.upsert_binary(key, module, version, timestamp, None, file_size)
         db.link(update_id, module, key, None, version)
-        return "not on the symbol server"
+        return reason
+
+    if image_size is None:
+        return missing("not on the symbol server")
     try:
         data = store.pe(module, timestamp, image_size).read_bytes()
-    except (NotAvailable, OSError) as exc:
-        return str(exc)
-    pe = PE(data)
+        pe = PE(data)
+    except NotAvailable as exc:
+        return missing(str(exc))
+    except ValueError:
+        return missing("symbol server returned a damaged file")
     if (pe.machine, pe.timestamp) != (0x8664, timestamp):
-        return "symbol server returned a different binary"
+        return missing("symbol server returned a different binary")
     hints[module] = image_size - ((file_size + 0xFFF) & ~0xFFF)
     sha256 = hashlib.sha256(data).hexdigest()
     # The symbol server files binaries by timestamp and image size, and builds
@@ -217,6 +230,10 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         todo = modules - scanned
         if not todo:
             continue
+        if shutil.which("7z") is None:  # before a package of up to 2 GB is downloaded for nothing
+            log(f"  {edition.name}: 7z is not installed, the update packages are not read")
+            db.conn.commit()
+            return
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
         try:
@@ -235,7 +252,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
                 outcome = _register(db, store, update_id, module, version, payload, hints)
                 if outcome != "ok":
                     problems.append(f"{module} {outcome}")
-        except NotAvailable as exc:  # leave the package unmarked so it is read again
+        except (NotAvailable, OSError) as exc:  # no answer: the package is read again next time
             db.conn.rollback()
             log(f"  {release.kb}: {exc}")
             continue

@@ -113,6 +113,9 @@ def sync(cfg: Config, db: DB, log=print, labels: set[str] | None = None) -> None
         todo = set(cfg.modules) - done
         if not todo:
             continue
+        if shutil.which("7z") is None:  # before an ISO of several GB is downloaded for nothing
+            log(f"  {edition.name}: 7z is not installed, release files not read")
+            continue
         download_dir = cfg.cache_dir / ".iso"
         try:
             iso = _locate(cfg, edition, download_dir, log)

@@ -188,6 +188,10 @@ def _search(
     found: dict[str, tuple[str, bytes]],
 ) -> None:
     names = _list(archive)
+    if not names and depth == 0:
+        # Nothing to list is 7z failing on the package, or not a package at all.
+        # Saying "it ships none of these files" would be wrong for good.
+        raise OSError(f"7z could not read {archive.name}")
     wanted: dict[str, tuple[str, str]] = {}  # module -> (version, path in archive)
     for name in names:
         match = _COMPONENT.match(name)

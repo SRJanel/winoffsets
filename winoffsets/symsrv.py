@@ -57,7 +57,7 @@ class Store:
         """
         base = (file_size + 0xFFF) & ~0xFFF
         span = 0xA00000 if file_size > 4 << 20 else 0x100000  # kernels have large BSS
-        sizes = sorted(range(base - 0x40000, base + span, 0x1000),
+        sizes = sorted(range(max(base - 0x40000, 0x1000), base + span, 0x1000),
                        key=lambda s: abs(s - base - hint))
 
         def exists(size: int) -> bool:
@@ -94,7 +94,10 @@ class Store:
         except NotAvailable:
             packed = path.with_name(name[:-1] + "_")
             self._download(f"{SERVER}/{name}/{key}/{packed.name}", packed)
-            _expand_cab(packed, path)
+            try:
+                _expand_cab(packed, path)
+            finally:
+                packed.unlink(missing_ok=True)
         with path.open("rb") as f:
             if not f.read(32).startswith(b"Microsoft C/C++ MSF 7.00"):
                 path.unlink()
@@ -122,6 +125,8 @@ class Store:
 
     def trim(self) -> None:
         """Evict least-recently-used files until the cache is under its limit."""
+        if not self.dir.is_dir():  # nothing was downloaded yet
+            return
         files = []
         for top in self.dir.iterdir():
             if top.name.startswith("."):  # work area of a run in progress
@@ -154,4 +159,3 @@ def _expand_cab(packed: Path, dest: Path) -> None:
         if not extracted:
             raise NotAvailable("could not expand compressed PDB")
         shutil.move(str(extracted[0]), dest)
-    packed.unlink(missing_ok=True)

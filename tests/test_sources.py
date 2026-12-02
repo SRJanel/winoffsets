@@ -181,6 +181,37 @@ class RegisterTests(Server):
         self.assertEqual((row["sha256"], row["timestamp"], row["shipped_version"]),
                          ("unreadable:demo.dll:10.0.20348.261", None, "10.0.20348.261"))
 
+    def missing(self) -> str:
+        return f"unlocated:demo.dll:{self.STAMP:08x}:"
+
+    def test_a_whole_file_the_server_does_not_have_is_recorded_as_such(self):
+        image = self.image("10.0.20348.261")
+        self.assertEqual(self.register(image), "not on the symbol server")
+        self.assertEqual(self.recorded()["sha256"], self.missing() + str(len(image)))
+
+    def test_another_file_under_the_same_key_is_recorded_as_missing(self):
+        self.web.pages[f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"] = (
+            self.image(stamp=self.STAMP + 1))
+        self.assertEqual(self.register(builders.pa30(self.STAMP, 0x800)),
+                         "symbol server returned a different binary")
+        self.assertEqual(self.recorded()["sha256"], self.missing() + str(0x800))
+        self.web.pages[f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"] = b"MZ"
+        shutil.rmtree(self.cfg.cache_dir)
+        self.assertEqual(self.register(builders.pa30(self.STAMP, 0x800)),
+                         "symbol server returned a damaged file")
+
+    def test_a_whole_file_cut_short_cannot_be_identified(self):
+        self.assertEqual(self.register(self.image()[:0x50]), "could not be read from the package")
+        self.assertEqual(self.recorded()["sha256"], "unreadable:demo.dll:10.0.20348.261")
+
+    def test_a_network_failure_is_not_an_answer(self):
+        image = self.image("10.0.20348.261")
+        self.web.pages[f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"] = (
+            requests.ConnectionError("connection reset"))
+        with self.assertRaisesRegex(OSError, "network error: connection reset"):
+            self.register(image)
+        self.assertIsNone(self.recorded())  # the caller reads the package again later
+
     def test_a_delta_whose_file_the_server_does_not_have_is_recorded_as_such(self):
         self.assertEqual(self.register(builders.pa30(self.STAMP, 0x800)),
                          "not on the symbol server")
@@ -203,7 +234,10 @@ class Catalog(Server):
         self.packages: dict[str, object] = {}  # KB -> {module: (version, payload)}, or an error
         self.read: list[tuple[str, set[str]]] = []  # the packages read, and for which modules
 
+        self.downloaded: list[str] = []
+
         def download(url, dest, session):
+            self.downloaded.append(url)
             dest.write_bytes(b"package")
 
         def module_files(package, work, modules):
@@ -297,6 +331,27 @@ class CatalogSyncTests(Catalog):
         self.assertEqual([kb for kb, _ in self.read], ["KB5005575"])
         self.assertEqual(self.files_of(self.update("KB5005575")["id"])["demo.dll"]["sha256"],
                          f"unlocated:demo.dll:{self.STAMP:08x}:{0x800}")
+
+    def test_a_file_whose_download_fails_leaves_the_package_to_be_read_again(self):
+        image = self.image()
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image)}}
+        address = f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"
+        self.web.pages[address] = requests.ConnectionError("connection reset")
+        said = self.sync()
+        self.assertIn("  KB5005575: network error: connection reset", said)
+        self.assertEqual([u["kb"] for u in self.db.updates()], ["KB5006699"])
+        self.read.clear()
+        sha = self.serve(image)
+        self.sync()
+        self.assertEqual([kb for kb, _ in self.read], ["KB5005575"])
+        self.assertEqual(self.files_of(self.update("KB5005575")["id"])["demo.dll"]["sha256"], sha)
+
+    def test_without_7z_no_package_is_downloaded(self):
+        with unittest.mock.patch.object(catalog.shutil, "which", return_value=None):
+            said = self.sync()
+        self.assertEqual(said[-1],
+                         "  Windows Server 2022: 7z is not installed, the update packages are not read")
+        self.assertEqual((self.downloaded, self.read), ([], []))
 
     def test_a_history_page_that_cannot_be_fetched_is_reported(self):
         self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
@@ -539,11 +594,12 @@ class PackageReadingTests(unittest.TestCase):
         self.assertEqual(self.psf("XYZ"), {"demo.dll": ("10.0.26100.1150", msu.UNREADABLE)})
 
     @unittest.skipUnless(HAVE_7Z, "7z is not installed")
-    def test_a_file_that_is_not_an_archive_holds_nothing(self):
+    def test_a_package_7z_cannot_read_is_an_error_not_a_package_that_ships_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             package = Path(tmp) / "KB1.msu"
             package.write_bytes(b"<html>an error page saved as a package</html>")
-            self.assertEqual(msu.module_files(package, Path(tmp), {"demo.dll"}), {})
+            with self.assertRaisesRegex(OSError, "7z could not read KB1.msu"):
+                msu.module_files(package, Path(tmp), {"demo.dll"})
 
 
 class Media(Server):
@@ -611,8 +667,16 @@ class MediaTests(Media):
         self.assertEqual([u["kb"] for u in self.db.updates()], [])
 
     def test_a_missing_image_is_reported_and_looked_for_again_next_time(self):
-        self.assertEqual(self.sync(),
+        with unittest.mock.patch.object(media.shutil, "which", return_value="/usr/bin/7z"):
+            said = self.sync()
+        self.assertEqual(said,
                          ["  Windows Server 2022: iso/media.bin not found, release files not read"])
+        self.assertEqual(self.read_modules(self.base()["id"]), set())
+
+    def test_without_7z_the_image_is_not_looked_for(self):
+        with unittest.mock.patch.object(media.shutil, "which", return_value=None):
+            said = self.sync()
+        self.assertEqual(said, ["  Windows Server 2022: 7z is not installed, release files not read"])
         self.assertEqual(self.read_modules(self.base()["id"]), set())
 
     def test_an_image_without_install_wim_is_reported(self):
@@ -641,7 +705,8 @@ class DownloadedMediaTests(Media):
 
     def test_it_is_not_downloaded_without_room_for_it(self):
         self.web.pages[self.ADDRESS] = builders.Reply(headers={"Content-Length": str(10**15)})
-        said = self.sync()
+        with unittest.mock.patch.object(media.shutil, "which", return_value="/usr/bin/7z"):
+            said = self.sync()
         self.assertEqual(len(said), 1)
         self.assertIn("the installation ISO is 1000000.0 GB and needs 2200000 GB free", said[0])
         self.assertEqual(self.web.asked, [("HEAD", self.ADDRESS)])

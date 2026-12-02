@@ -57,6 +57,8 @@ class PDB:
             if self._f.read(32) != _MAGIC:
                 raise ValueError("not a PDB 7.0 file")
             self._page, _, _, dir_size, _ = struct.unpack("<5I", self._f.read(20))
+            if not 0x200 <= self._page <= 0x10000 or self._page & (self._page - 1):
+                raise ValueError(f"damaged PDB: page size {self._page:#x}")
             dir_pages = -(-dir_size // self._page)
             map_pages = struct.unpack(
                 f"<{-(-dir_pages * 4 // self._page)}I",
