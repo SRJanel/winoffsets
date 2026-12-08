@@ -175,8 +175,7 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     # Installation media read from an ISO has no date.
     print("  ".join(part for part in (asked, update.kb, update.released, update.edition) if part))
     if len(same) > 1:
-        print(f"Same update and files: {', '.join(b for b in same if b != asked)} "
-              f"(file versions say {update.line})")
+        print(browse.same_as(cfg, update, asked))
     if untracked:
         print(f"\n{untracked}", file=sys.stderr)
         return 1
@@ -191,7 +190,7 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         elif view.stale:
             state = f"  [offsets.toml changed since these were resolved: run 'update {again}']"
         elif view.state == "ok" and view.verified == 0:
-            state = "  [read from a twin file with another version number]"
+            state = f"  [{browse.TWIN}]"
         if view.state == "missing":  # no file at all: the reason is all there is to say
             print(f"\n{view.module}  [{view.detail}]")
             continue

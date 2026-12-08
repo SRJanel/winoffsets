@@ -428,6 +428,20 @@ def builds(cfg: Config, update: Update) -> list[str]:
     return [f"{n}.{update.ubr}" for n in sorted(numbers)]
 
 
+TWIN = "read from a twin of this file: same timestamp and size"
+
+
+def same_as(cfg: Config, update: Update, shown_as: str) -> str:
+    """What to say of an update that several build numbers name, or '' when one does."""
+    same = builds(cfg, update)
+    if len(same) < 2:
+        return ""
+    asked = shown_as.split(".")[0]
+    stamped = f"The files are stamped 10.0.{update.line}"
+    return (f"Same update and files as {', '.join(b for b in same if b != shown_as)}. "
+            + (f"{stamped}." if asked == str(update.line) else f"{stamped}, not {asked}."))
+
+
 def label(cfg: Config, update: Update) -> str:
     """The build an update is listed under: '19041.5965', or '19045 (RTM)' for a release."""
     return update.build if update.ubr is not None else builds(cfg, update)[0]

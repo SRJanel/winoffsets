@@ -457,7 +457,11 @@ class CommandLineTests(Fixture):
         code, out, _ = self.run_cli("19045.900")
         self.assertEqual(code, 0)
         self.assertTrue(out.startswith("19045.900 "))  # the build asked for comes first
-        self.assertIn("Same update and files: 19041.900 (file versions say 19041)", out)
+        self.assertIn("Same update and files as 19041.900. The files are stamped 10.0.19041, "
+                      "not 19045.\n", out)
+        # Asked by the number the files carry, there is no other number to set it against.
+        self.assertIn("Same update and files as 19045.900. The files are stamped 10.0.19041.\n",
+                      self.run_cli("19041.900")[1])
         self.assertIn("Plain", out)
 
     def test_a_name_that_is_not_tracked_says_where_to_add_it(self):
@@ -562,8 +566,8 @@ class CommandLineTests(Fixture):
         self.assertEqual(self.run_cli("search", "19041", "rtm")[1].split()[:3],
                          ["19041", "(RTM)", "BASE"])
         _, out, _ = self.run_cli("19045.900")
-        self.assertIn("demo.dll  10.0.19041.900  [read from a twin file with another version "
-                      "number]", out)
+        self.assertIn("demo.dll  10.0.19041.900  [read from a twin of this file: same timestamp "
+                      "and size]", out)
 
     def test_offsets_toml_is_looked_for_in_the_current_folder_then_next_to_the_code(self):
         with contextlib.chdir(self.tmp.name):
@@ -577,7 +581,7 @@ class CommandLineTests(Fixture):
         _, out, _ = self.run_cli("KB3", "-n", "plain")
         self.assertEqual(out.splitlines()[:2], [
             "19045.900  KB3  2021-03-09  Windows 10 2004 - 22H2",
-            "Same update and files: 19041.900 (file versions say 19041)",
+            "Same update and files as 19041.900. The files are stamped 10.0.19041, not 19045.",
         ])
         self.assertIn("  Plain                                        0x3          pdb", out)
 
@@ -884,7 +888,21 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(app.query_one("#updates").get_row_at(0)[0]), "19045.900")
             self.assertIn("19045.900  KB3", app.query_one("#offsets-pane").border_title)
             self.assertEqual(str(app.query_one("#same").render()),
-                             "Same update and files: 19041.900 (file versions say 19041)")
+                             "Same update and files as 19041.900. The files are stamped "
+                             "10.0.19041, not 19045.")
+
+    async def test_the_line_on_equal_builds_is_wrapped_not_cut_on_a_narrow_terminal(self):
+        async with self.opened(60) as (app, pilot):
+            await pilot.press("/", *"19045.900")
+            await pilot.pause()
+            self.assertEqual(app.query_one("#same").size.height, 2)
+
+    async def test_a_twin_is_said_under_the_file_name(self):
+        self.db.conn.execute("UPDATE binaries SET verified = 0 WHERE sha256 = ?", ("c" * 64,))
+        async with self.opened() as (app, _):
+            self.assertEqual([row[0] for row in self.offsets(app)][:2], [
+                "demo.dll  10.0.19041.900",
+                "read from a twin of this file: same timestamp and size"])
 
     async def test_the_filter_stays_from_one_update_to_the_next(self):
         async with self.opened() as (app, pilot):
@@ -898,6 +916,8 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertIn('3 of 4  with "member"', self.title(app, "#updates-pane"))
             await pilot.press("down")  # KB2, which carries the file of KB1
             await pilot.pause()
+            # One build number names it: there is no line on equal builds.
+            self.assertFalse(app.query_one("#same").has_class("shown"))
             names = [row[0] for row in self.offsets(app)]
             self.assertEqual((names[0], names[-1]), ("demo.dll  10.0.19041.500", "_S.Member"))
             self.assertNotIn("Plain", names)

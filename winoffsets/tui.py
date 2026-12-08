@@ -139,7 +139,7 @@ class Tui(App):
     #same, #status {
         height: 1; padding: 0 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis;
     }
-    #same { display: none; }
+    #same { display: none; height: auto; text-wrap: wrap; }
     #same.shown { display: block; }
     #status.busy { color: $text-accent; }
     #status.ok { color: $text-success; }
@@ -367,10 +367,9 @@ class Tui(App):
                                     if "0x" in searched.lower() else ""))
             return
         shown_as = self.shown_as.get(str(update.id), update.build)
-        builds = browse.builds(self.cfg, update)
-        same.set_class(len(builds) > 1, "shown")
-        same.update(Text(f"Same update and files: {', '.join(b for b in builds if b != shown_as)} "
-                         f"(file versions say {update.line})"))
+        equal = browse.same_as(self.cfg, update, shown_as)
+        same.set_class(bool(equal), "shown")
+        same.update(Text(equal))
 
         total = kept = 0
         for view in self.views:
@@ -404,7 +403,7 @@ class Tui(App):
         if view.stale:
             return "offsets.toml changed since; values may be incomplete (press r)", "warn"
         carried = f"not in this update; file from {view.carried_from}" if view.carried_from else ""
-        twin = "read from a twin file (other version number)" if view.verified == 0 else ""
+        twin = browse.TWIN if view.verified == 0 else ""
         return "; ".join(filter(None, [carried, twin])), ""
 
     def tell(self, table: DataTable, text: str, role: str = "", indent: str = "") -> None:
