@@ -14,3 +14,4 @@ export/
 build/
 venv/
 .venv/
+winoffsets-venv/
