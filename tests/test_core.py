@@ -566,8 +566,8 @@ class CommandLineTests(Fixture):
         self.assertEqual(self.run_cli("search", "19041", "rtm")[1].split()[:3],
                          ["19041", "(RTM)", "BASE"])
         _, out, _ = self.run_cli("19045.900")
-        self.assertIn("demo.dll  10.0.19041.900  [read from a twin of this file: same timestamp "
-                      "and size]", out)
+        self.assertIn("demo.dll  10.0.19041.900  [read from a twin: same timestamp and size as "
+                      "this file]", out)
 
     def test_offsets_toml_is_looked_for_in_the_current_folder_then_next_to_the_code(self):
         with contextlib.chdir(self.tmp.name):
@@ -902,7 +902,7 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
         async with self.opened() as (app, _):
             self.assertEqual([row[0] for row in self.offsets(app)][:2], [
                 "demo.dll  10.0.19041.900",
-                "read from a twin of this file: same timestamp and size"])
+                "read from a twin: same timestamp and size as this file"])
 
     async def test_the_filter_stays_from_one_update_to_the_next(self):
         async with self.opened() as (app, pilot):

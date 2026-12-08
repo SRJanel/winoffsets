@@ -428,7 +428,7 @@ def builds(cfg: Config, update: Update) -> list[str]:
     return [f"{n}.{update.ubr}" for n in sorted(numbers)]
 
 
-TWIN = "read from a twin of this file: same timestamp and size"
+TWIN = "read from a twin: same timestamp and size as this file"
 
 
 def same_as(cfg: Config, update: Update, shown_as: str) -> str:
