@@ -635,6 +635,20 @@ class StoreTests(unittest.TestCase):
                 self.store.locate("demo.dll", 0x5A820AF0, 0x8200)
         self.assertTrue(wait.called)
 
+    def test_a_size_the_server_will_not_answer_a_head_for_is_asked_with_a_get(self):
+        def refused(answer: int):  # 405 to a HEAD; *answer* to a GET of the first byte
+            return lambda url, kwargs: builders.Reply(
+                status=answer if "Range" in kwargs["headers"] else 405, headers={"Allow": "GET"})
+
+        at = (symsrv.SERVER + "/demo.dll/5A820AF0{:x}/demo.dll").format
+        self.web.pages[at(0xA000)] = refused(404)  # seen on msdl: a size at which nothing is
+        self.web.pages[at(0xB000)] = b""
+        with unittest.mock.patch.object(symsrv.time, "sleep") as wait:
+            self.assertEqual(self.store.locate("demo.dll", 0x5A820AF0, 0x8200), 0xB000)
+            self.web.pages[at(0xB000)] = refused(206)  # and a file that is there
+            self.assertEqual(self.store.locate("demo.dll", 0x5A820AF0, 0x8200), 0xB000)
+        self.assertFalse(wait.called)  # it answered: nothing to wait for and try again
+
     def aged(self, name: str, size: int, days: float) -> Path:
         path = self.cache / name
         path.parent.mkdir(parents=True, exist_ok=True)

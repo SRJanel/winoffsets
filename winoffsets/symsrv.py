@@ -67,6 +67,12 @@ class Store:
                     status = self._session.head(
                         url, headers=HEADERS, timeout=30, allow_redirects=True
                     ).status_code
+                    if status == 405:
+                        # The server refuses a HEAD for some keys ("Allow: GET"), whether
+                        # a file is there or not. A GET of the first byte tells which.
+                        with self._session.get(url, headers={**HEADERS, "Range": "bytes=0-0"},
+                                               stream=True, timeout=30) as resp:
+                            status = 200 if resp.status_code == 206 else resp.status_code
                 except requests.RequestException:
                     status = None
                 if status in (200, 404):
