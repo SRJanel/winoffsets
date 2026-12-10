@@ -27,12 +27,16 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
          log=print) -> tuple[list[browse.Update], dict[str, int]]:
     """Resolve only the updates *pick* selects from the list of all updates.
 
-    The index is small and is refreshed whole; with *refresh_index* off, only
-    modules that were never indexed (just added to offsets.toml) are fetched.
+    The index is small and is refreshed whole, and the Server versions are
+    listed again: an update released since the last run is then known before
+    *pick* chooses. With *refresh_index* off, only modules that were never
+    indexed (just added to offsets.toml) are fetched.
     Binaries and PDBs are downloaded for the chosen updates alone.
     """
+    listed = None
     if refresh_index:
         index.sync(cfg, db, log=log)
+        listed = catalog.listing(cfg, db, log=log)
     else:
         known = {r[0] for r in db.conn.execute("SELECT DISTINCT module FROM binaries")}
         new = [m for m in cfg.modules if m not in known]
@@ -42,7 +46,8 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     wanted: dict[int, set[str]] = {}
     for u in chosen:
         wanted.setdefault(u.line, set()).update(kb.strip() for kb in u.kb.split(","))
-    catalog.sync(cfg, db, log=log, only=wanted)  # reads a package only if a module is unread
+    # Reads a package only if a module is unread.
+    catalog.sync(cfg, db, log=log, only=wanted, listed=listed)
     # The installation media is only worth reading (it may be a 5 GB download)
     # when a chosen update still has no file for some module.
     lacking = {u.label for u in chosen

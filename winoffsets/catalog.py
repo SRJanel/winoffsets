@@ -202,12 +202,8 @@ def _register(
     return "ok"
 
 
-def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | None = None) -> None:
-    session = requests.Session()
-    store = Store(cfg.cache_dir, cfg.cache_limit_gb)
-    work = cfg.cache_dir / ".packages"
-    hints: dict[str, int] = {}
-    modules = set(cfg.modules)
+def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Release]:
+    """The updates Microsoft lists for *edition*, less those the index gave with their files."""
     if edition.history_url:
         found = listed_releases(edition.build, edition.history_url, session)
     else:
@@ -217,10 +213,29 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         "SELECT u.kb FROM updates u WHERE u.line = ? AND u.label != ? "
         "AND EXISTS (SELECT 1 FROM update_files f WHERE f.update_id = u.id)",
         (edition.line, edition.label))}
-    found = [r for r in found if r.kb not in indexed]  # the index already has those
+    return [r for r in found if r.kb not in indexed]  # the index already has those
+
+
+def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | None = None,
+                  found: list[Release] | None = None) -> None:
+    session = requests.Session()
+    store = Store(cfg.cache_dir, cfg.cache_limit_gb)
+    work = cfg.cache_dir / ".packages"
+    hints: dict[str, int] = {}
+    modules = set(cfg.modules)
+    if found is None:
+        found = _listed(db, edition, session, log)
     if only is not None:
         found = [r for r in found if r.kb in only]
-    log(f"  {edition.name}: {len(found)} to read from packages")
+    need_read = 0
+    for r in found:
+        uid = db.upsert_update(edition.line, r.ubr, r.kb, edition.label, r.released)
+        scanned = {row[0] for row in db.conn.execute(
+            "SELECT module FROM package_scans WHERE update_id = ?", (uid,))}
+        if modules - scanned:
+            need_read += 1
+    if need_read:
+        log(f"  {edition.name}: {need_read} to read from packages")
     failed = 0
     for release in found:
         update_id = db.upsert_update(
@@ -275,14 +290,45 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         log(f"  {release.kb} .{release.ubr}: {len(files)} of {len(todo)} modules{note}")
 
 
-def sync(cfg: Config, db: DB, log=print, only: dict[int, set[str]] | None = None) -> None:
+def listing(cfg: Config, db: DB, log=print) -> dict[str, list[Release]]:
+    """List the updates of the editions configured with ``catalog_title``, without reading any.
+
+    ``sync`` can be told which packages to read, and what tells it is chosen
+    among the updates of the database. One released since the last run is only
+    on Microsoft's page: it is added here, unread, so that it can be chosen.
+    The lists are returned by edition label, for ``sync`` to work from.
+    """
+    listed: dict[str, list[Release]] = {}
+    for edition in cfg.editions:
+        if not edition.catalog_title:
+            continue
+        try:
+            found = _listed(db, edition, requests.Session(), log)
+        except requests.RequestException as exc:
+            log(f"  {edition.name}: {exc}")
+            continue
+        for release in found:
+            db.upsert_update(edition.line, release.ubr, release.kb, edition.label, release.released)
+        db.conn.commit()
+        listed[edition.label] = found
+    return listed
+
+
+def sync(cfg: Config, db: DB, log=print, only: dict[int, set[str]] | None = None,
+         listed: dict[str, list[Release]] | None = None) -> None:
     """Index editions that are configured with ``catalog_title``.
 
     *only* maps a build line to the KBs wanted: other packages are left unread.
+    *listed* is what ``listing`` returned, when it was called first: the pages
+    are not fetched a second time.
     """
     for edition in cfg.editions:
-        if edition.catalog_title and (only is None or edition.line in only):
-            try:
-                _sync_edition(cfg, db, edition, log, None if only is None else only[edition.line])
-            except requests.RequestException as exc:
-                log(f"  {edition.name}: {exc}")
+        if not edition.catalog_title or (only is not None and edition.line not in only):
+            continue
+        if listed is not None and edition.label not in listed:
+            continue  # its page could not be fetched, and that was said
+        try:
+            _sync_edition(cfg, db, edition, log, None if only is None else only[edition.line],
+                          None if listed is None else listed[edition.label])
+        except requests.RequestException as exc:
+            log(f"  {edition.name}: {exc}")

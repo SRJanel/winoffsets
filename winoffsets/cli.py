@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 from . import browse, edr, publish, resolve, sync
@@ -52,6 +53,27 @@ def _table(cfg: Config, updates: list[browse.Update], out=None) -> None:
               file=out or sys.stdout)
 
 
+def _table_latest(cfg: Config, updates: list[browse.Update]) -> None:
+    """Print the --latest table, grouping recent updates apart from older ones."""
+    dates = [u.released for u in updates if u.released]
+    if not dates:
+        print("Latest update per Windows version:")
+        _table(cfg, updates)
+        return
+    newest = max(dates)
+    cutoff = str(date.fromisoformat(newest) - timedelta(days=60))
+    recent = [u for u in updates if u.released and u.released >= cutoff]
+    older = [u for u in updates if not u.released or u.released < cutoff]
+    if older:
+        print("Older versions (last update available):")
+        _table(cfg, older)
+        print("\nCurrently updated:")
+        _table(cfg, recent)
+    else:
+        print("Latest update per Windows version:")
+        _table(cfg, updates)
+
+
 def cmd_publish(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     import subprocess
 
@@ -84,8 +106,21 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         if not chosen:
             print(f"No update matches '{query}'.", file=sys.stderr)
             return 1
-        _table(cfg, sorted(chosen, key=lambda u: (u.line, u.ubr or 0)))
-        print(f"{len(chosen)} update(s) up to date, {sum(tally.values())} binaries resolved now.")
+        sorted_updates = sorted(chosen, key=lambda u: (u.line, u.ubr or 0))
+        resolved = sum(tally.values())
+        if args.latest:
+            _table_latest(cfg, sorted_updates)
+        else:
+            _table(cfg, sorted_updates)
+        what = "version(s)" if args.latest else "update(s)"  # --latest: one update per version
+        # Listed, and something of it could not be fetched this time (a package, a file).
+        partial = [browse.label(cfg, u) for u in sorted_updates if sync.incomplete(cfg, db, u)]
+        done = f"{resolved} binaries resolved" if resolved else (
+            "nothing resolved" if partial else "all already up to date")
+        print(f"{len(chosen)} {what}, {done}.")
+        if partial:
+            print(f"Not complete: {', '.join(partial)}. The lines above say why; "
+                  "run the command again to retry.")
         return 0
     sync.everything(cfg, db, retry=args.retry, workers=args.workers,
                     resolve_offsets=not args.index_only)

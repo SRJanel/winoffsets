@@ -472,6 +472,52 @@ history_url = "https://support.test/server-23h2-history"
                          (25398, 2330, "2026-05-12"))
 
 
+class NewUpdateTests(Catalog):
+    """A Server update released since the last run. Only Microsoft's page tells that it
+    exists, so the page is read before an update is chosen, not after."""
+
+    def setUp(self):
+        super().setUp()
+        for target, name, result in ((media, "sync", None), (resolve, "resolve_all", {})):
+            patch = unittest.mock.patch.object(target, name, return_value=result)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def some(self, pick, said: list[str] | None = None) -> list[str]:
+        log = (lambda _: None) if said is None else said.append
+        chosen, _ = sync.some(self.cfg, self.db, pick, log=log)
+        return [u.kb for u in chosen]
+
+    def test_the_newest_update_is_the_newest_one_listed_not_the_newest_one_known(self):
+        self.sync(only={20348: {"KB5005575"}})  # the only update there was at the last run
+        self.read.clear()
+        self.assertEqual(self.some(browse.latest), ["KB5006699"])
+        self.assertEqual([kb for kb, _ in self.read], ["KB5006699"])
+
+    def test_an_update_the_database_never_saw_can_be_asked_for(self):
+        self.assertEqual(self.some(lambda ups: browse.search(ups, "KB5006699")), ["KB5006699"])
+        self.assertEqual([kb for kb, _ in self.read], ["KB5006699"])  # no other package is read
+
+    def test_the_updates_that_were_not_asked_for_are_listed_unread(self):
+        self.some(browse.latest)
+        (older,) = browse.search(browse.list_updates(self.cfg, self.db), "KB5005575")
+        self.assertEqual({(v.state, v.detail) for v in browse.details(self.cfg, self.db, older)},
+                         {("missing", browse.UNREAD)})
+        self.assertTrue(sync.incomplete(self.cfg, self.db, older))  # asking for it reads it
+
+    def test_the_page_is_fetched_once_and_a_failure_is_said_once(self):
+        said: list[str] = []
+        self.some(browse.latest, said)
+        self.assertEqual(self.web.asked.count(("GET", catalog.HISTORY_URL)), 1)
+        self.assertEqual([line for line in said if "listed" in line],
+                         ["  Windows Server 2022: 2 updates listed"])
+        self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
+        said.clear()
+        self.some(browse.latest, said)
+        self.assertEqual([line for line in said if "Server" in line],
+                         ["  Windows Server 2022: no route to host"])
+
+
 class IncompleteTests(Server):
     """Whether asking for a build should first go and fetch something."""
 
@@ -817,7 +863,7 @@ class IndexTests(Server):
         self.serve_index("demo.dll", {"a" * 64: self.ENTRY})
         said: list[str] = []
         index.sync(self.cfg, self.db, log=said.append)
-        self.assertEqual(said, ["  demo.dll: 1 binaries in 3 update listings",
+        self.assertEqual(said, ["  demo.dll: 1 binaries, 3 updates",
                                 "  other.sys: other.sys is not in the Winbindex index"])
         binary = self.db.binary("a" * 64)
         self.assertEqual((binary["version"], binary["timestamp"], binary["image_size"]),
@@ -835,7 +881,7 @@ class IndexTests(Server):
         self.serve_index("other.sys", {"b" * 64: self.ENTRY})
         said: list[str] = []
         index.sync(self.cfg, self.db, log=said.append)
-        self.assertEqual(said, ["  demo.dll: reset", "  other.sys: 1 binaries in 3 update listings"])
+        self.assertEqual(said, ["  demo.dll: reset", "  other.sys: 1 binaries, 3 updates"])
         self.web.asked.clear()
         index.sync(self.cfg, self.db, log=said.append, modules=["other.sys"])
         self.assertEqual(self.web.asked, [("GET", index.INDEX_URL.format(name="other.sys"))])
@@ -847,7 +893,8 @@ class SyncTests(Server):
     def setUp(self):
         super().setUp()
         self.calls: list[tuple] = []
-        for target, name, result in ((index, "sync", None), (catalog, "sync", None),
+        for target, name, result in ((index, "sync", None), (catalog, "listing", {"listed": []}),
+                                     (catalog, "sync", None),
                                      (media, "sync", None), (resolve, "fill_versions", None),
                                      (resolve, "resolve_all", {"ok": 1})):
             def stand_in(*args, _name=f"{target.__name__.split('.')[-1]}.{name}",
@@ -885,13 +932,17 @@ class SyncTests(Server):
         self.assertEqual(([u.kb for u in chosen], tally), (["KB5005575"], {"ok": 1}))
         self.assertEqual(self.calls, [
             ("index.sync", {"modules": ["other.sys"]}),  # never indexed: just added to the file
-            ("catalog.sync", {"only": {20348: {"KB5005575"}}}),
+            ("catalog.sync", {"only": {20348: {"KB5005575"}}, "listed": None}),
             ("media.sync", {"labels": {"server-2022"}}),  # other.sys has no file in that update
             ("resolve.resolve_all", {"retry": False, "workers": 6, "only": {"a" * 64}}),
         ])
         self.calls.clear()
         sync.some(self.cfg, self.db, lambda ups: [], log=lambda _: None)
-        self.assertEqual(self.calls[:2], [("index.sync", {}), ("catalog.sync", {"only": {}})])
+        # The Server versions are listed before anything is chosen, and from that listing.
+        self.assertEqual(self.calls[:3], [
+            ("index.sync", {}), ("catalog.listing", {}),
+            ("catalog.sync", {"only": {}, "listed": {"listed": []}}),
+        ])
 
 
 if __name__ == "__main__":

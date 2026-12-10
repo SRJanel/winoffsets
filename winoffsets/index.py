@@ -80,4 +80,4 @@ def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> No
             log(f"  {module}: {exc}")
             continue
         binaries, links = ingest(cfg, db, module, index)
-        log(f"  {module}: {binaries} binaries in {links} update listings")
+        log(f"  {module}: {binaries} binaries, {links} updates")

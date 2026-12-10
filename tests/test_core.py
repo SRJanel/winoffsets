@@ -796,9 +796,20 @@ class CommandLineTests(Fixture):
             code, out, _ = self.run_cli("update", "19041", "--latest")
             self.assertEqual(code, 0)
             self.assertEqual(out.splitlines()[1:], [
+                "Latest update per Windows version:",
                 "19041.900          2021-03-09  KB3        Windows 10 2004 - 22H2",
-                "1 update(s) up to date, 2 binaries resolved now.",
+                "1 version(s), 2 binaries resolved.",
             ])
+            _, out, _ = self.run_cli("update", "kb3")  # without --latest these are updates
+            self.assertEqual(out.splitlines()[1:], [
+                "19041.900          2021-03-09  KB3        Windows 10 2004 - 22H2",
+                "1 update(s), 2 binaries resolved.",
+            ])
+            # An update that is listed and could not be read is not passed off as done.
+            with unittest.mock.patch.object(cli.sync, "incomplete", return_value=True):
+                _, out, _ = self.run_cli("update", "kb3")
+            self.assertEqual(out.splitlines()[-1], "Not complete: 19041.900. The lines above "
+                                                   "say why; run the command again to retry.")
             code, _, err = self.run_cli("update", "kb999")
             self.assertEqual((code, err), (1, "No update matches 'kb999'.\n"))
 
