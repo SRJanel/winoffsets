@@ -12,6 +12,7 @@ from .db import DB
 
 INDEX_URL = "https://winbindex.m417z.com/data/by_filename_compressed/{name}.json.gz"
 MACHINE_AMD64 = 0x8664
+SHOWN = 10  # new updates named one by one; beyond that, their number
 
 
 class NotIndexed(RuntimeError):
@@ -36,7 +37,7 @@ def _build_and_ubr(text: str | None) -> tuple[int | None, int | None]:
 
 
 def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int]:
-    """Store one module's index. Returns (binaries, update links) seen."""
+    """Store one module's index. Returns how many binaries it lists, and in how many updates."""
     binaries = links = 0
     for sha256, entry in index.items():
         info = entry.get("fileInfo") or {}
@@ -65,7 +66,7 @@ def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int]:
                 if line is None:
                     continue
                 db.link(db.upsert_update(line, ubr, kb, label, released), module, sha256)
-                links += 1
+                links += ubr is not None  # the first release of a version is not an update
     db.conn.commit()
     return binaries, links
 
@@ -73,11 +74,41 @@ def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int]:
 def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> None:
     """Refresh the index of every tracked module, or only of *modules*."""
     session = requests.Session()
-    for module in (cfg.modules if modules is None else modules):
+    names = list(cfg.modules if modules is None else modules)
+    width = max(map(len, names), default=0)
+    many = lambda n, one, some: f"{n:,} {one if n == 1 else some}"  # noqa: E731
+    count = lambda sql, *values: db.conn.execute(sql, values).fetchone()[0]  # noqa: E731
+    last_known, new_binaries, read = count("SELECT COALESCE(MAX(id), 0) FROM updates"), 0, 0
+    for module in names:
         try:
             index = fetch_index(module, session)
         except (NotIndexed, requests.RequestException) as exc:
             log(f"  {module}: {exc}")
             continue
+        had = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module)
         binaries, links = ingest(cfg, db, module, index)
-        log(f"  {module}: {binaries} binaries, {links} updates")
+        new = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module) - had
+        new_binaries += new
+        read += 1
+        # Totals of the list as it is now: most of it was known. What is new is said apart.
+        log(f"  {module:<{width}}  {binaries:>6,} {'binary' if binaries == 1 else 'binaries'} "
+            f"in {links:>6,} {'update' if links == 1 else 'updates'}"
+            + (f"  ({many(new, 'binary is', 'binaries are')} new)" if new else ""))
+    if not read:
+        return
+    added = db.conn.execute(
+        "SELECT released, line, ubr, kb FROM updates WHERE id > ? AND ubr IS NOT NULL "
+        "ORDER BY released DESC, line, ubr", (last_known,)).fetchall()
+    if not added and not new_binaries:
+        log("  Nothing new since the last run.")
+        return
+    # One message: the count, then the updates themselves, the newest first.
+    lines = [f"  New since the last run: {many(len(added), 'update', 'updates')}, "
+             f"{many(new_binaries, 'binary', 'binaries')}."]
+    builds = [f"{line}.{ubr}" for _, line, ubr, _ in added[:SHOWN]]
+    width = max(map(len, builds), default=0)
+    lines += [f"    {released or '':<10}  {build:<{width}}  {kb}"
+              for build, (released, _, _, kb) in zip(builds, added)]
+    if len(added) > SHOWN:
+        lines.append(f"    ... and {many(len(added) - SHOWN, 'older one', 'older ones')}")
+    log("\n".join(lines))

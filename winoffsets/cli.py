@@ -93,8 +93,20 @@ def cmd_scans(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     return 0 if resolve.check_scans(cfg, db) else 1
 
 
+class _Steps:
+    """Prints what an update says of its progress, a blank line before each step."""
+
+    said = False
+
+    def __call__(self, text: str) -> None:
+        if self.said and not text.startswith(" "):
+            print()
+        self.said = True
+        print(text)
+
+
 def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    print("Syncing update index...")
+    say = _Steps()
     if args.terms or args.latest:
         query = " ".join(args.terms)
 
@@ -102,10 +114,12 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             found = browse.search(updates, query) if query else updates
             return browse.latest(found) if args.latest else found
 
-        chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers)
+        chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers, log=say)
         if not chosen:
             print(f"No update matches '{query}'.", file=sys.stderr)
             return 1
+        if say.said:
+            print()
         sorted_updates = sorted(chosen, key=lambda u: (u.line, u.ubr or 0))
         resolved = sum(tally.values())
         if args.latest:
@@ -123,7 +137,9 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
                   "run the command again to retry.")
         return 0
     sync.everything(cfg, db, retry=args.retry, workers=args.workers,
-                    resolve_offsets=not args.index_only)
+                    resolve_offsets=not args.index_only, log=say)
+    if say.said:
+        print()
     return cmd_status(cfg, db, args)
 
 

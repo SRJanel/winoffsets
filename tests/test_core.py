@@ -781,12 +781,20 @@ class CommandLineTests(Fixture):
             self.assertEqual(err, "Not downloaded: demo.dll: not on the symbol server\n")
 
     def test_update_alone_does_everything_then_prints_the_status(self):
-        with unittest.mock.patch.object(cli.sync, "everything") as everything:
+        def steps(cfg, db, log, **kwargs):  # what the update says as it goes
+            for line in ("First step...", "  a line of it", "Second step...", "  one of its own"):
+                log(line)
+
+        with unittest.mock.patch.object(cli.sync, "everything", side_effect=steps) as everything:
             code, out, _ = self.run_cli("update", "--retry", "--workers", "2")
         self.assertEqual(code, 0)
+        said = everything.call_args.kwargs.pop("log")
         self.assertEqual(everything.call_args.kwargs,
                          {"retry": True, "workers": 2, "resolve_offsets": True})
-        self.assertEqual(out.splitlines()[0], "Syncing update index...")
+        # Each step stands apart from the one before, and the status from them all.
+        self.assertEqual(out.splitlines()[:6], [
+            "First step...", "  a line of it", "", "Second step...", "  one of its own", ""])
+        self.assertTrue(said.said)
         self.assertIn("demo.dll: 3 binaries resolved", out)
         with unittest.mock.patch.object(cli.sync, "everything") as everything:
             self.run_cli("update", "--index-only")
@@ -799,13 +807,13 @@ class CommandLineTests(Fixture):
         with unittest.mock.patch.object(cli.sync, "some", some):
             code, out, _ = self.run_cli("update", "19041", "--latest")
             self.assertEqual(code, 0)
-            self.assertEqual(out.splitlines()[1:], [
+            self.assertEqual(out.splitlines(), [
                 "Latest update per Windows version:",
                 "19041.900          2021-03-09  KB3        Windows 10 2004 - 22H2",
                 "1 version(s), 2 binaries resolved.",
             ])
             _, out, _ = self.run_cli("update", "kb3")  # without --latest these are updates
-            self.assertEqual(out.splitlines()[1:], [
+            self.assertEqual(out.splitlines(), [
                 "19041.900          2021-03-09  KB3        Windows 10 2004 - 22H2",
                 "1 update(s), 2 binaries resolved.",
             ])
@@ -962,6 +970,28 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             note = table.get_row_at(1)[0]
             self.assertEqual(note.plain.strip(), "not resolved yet (press r)")
             self.assertEqual(note.style.color, app.ink["warn"].color)
+
+    async def test_the_bottom_line_shows_what_an_update_is_doing_not_the_explanation_of_it(self):
+        def everything(cfg, db, log):
+            # A step explains itself over several lines, for the command line.
+            log("Step one: reading...\n  Source: somewhere.\n  What its numbers are.")
+            log("  demo.dll   3 binaries in 2 updates")
+            return {"ok": 1}
+
+        async with self.opened() as (app, pilot):
+            shown, say = [], app.say
+            with unittest.mock.patch.object(tui.sync, "everything", everything), \
+                    unittest.mock.patch.object(app, "say", lambda *told: (shown.append(told),
+                                                                         say(*told))[1]):
+                await pilot.press("U")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+            self.assertEqual([told for told in shown if told], [
+                ("Checking for new updates...", "busy"),
+                ("Step one: reading...", "busy"),
+                ("demo.dll   3 binaries in 2 updates", "busy"),
+                ("Up to date (1 binaries resolved)", "ok"),
+            ])
 
     async def test_the_bottom_line_reports_a_result_then_an_error_as_written(self):
         async with self.opened() as (app, pilot):

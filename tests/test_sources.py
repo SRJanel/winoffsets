@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import unittest
 import unittest.mock
+from dataclasses import replace
 from pathlib import Path
 
 import requests
@@ -275,7 +276,7 @@ class CatalogSyncTests(Catalog):
         sha = self.serve(image)
         self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image)}}
         self.assertEqual(self.sync(), [
-            "  Windows Server 2022: 2 updates listed",
+            "  Windows Server 2022: 2 updates on Microsoft's list, 2 new",
             "  Windows Server 2022: 2 updates to read from their packages",
             "  KB5005575 (20348.230): looking for its package in the Microsoft Update Catalog...",
             "  KB5005575 (20348.230): downloading the package (334 MB)...",
@@ -512,7 +513,8 @@ class SharedLineTests(Catalog):
         self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", "11-24H2", "2024-10-08"),
                      "demo.dll", "a" * 64)
         said = self.sync(only={26100: {"KB5044284", "KB5046617"}})
-        self.assertEqual(said[:2], ["  Windows Server 2025: 2 updates listed",
+        self.assertEqual(said[:2], ["  Windows Server 2025: 2 updates on Microsoft's list, "
+                                    "1 shared with Windows 10/11, 1 new",
                                     "  Windows Server 2025: 1 update to read from its package"])
         self.assertEqual([kb for kb, _ in self.read], ["KB5046617"])
         self.assertEqual(self.update("KB5046617")["label"], "server-2025")
@@ -574,7 +576,7 @@ history_url = "https://support.test/server-23h2-history"
         self.web.pages["https://support.test/server-23h2-history"] = (
             "<a>May 12, 2026&mdash;KB5087541 (OS Build 25398.2330)</a>")
         said = self.sync(only={25398: {"KB5087541"}})
-        self.assertEqual(said[0], "  Windows Server 23H2: 1 updates listed")
+        self.assertEqual(said[0], "  Windows Server 23H2: 1 update on Microsoft's list, 1 new")
         update = self.update("KB5087541")
         self.assertEqual((update["line"], update["ubr"], update["released"]),
                          (25398, 2330, "2026-05-12"))
@@ -617,12 +619,17 @@ class NewUpdateTests(Catalog):
         said: list[str] = []
         self.some(browse.latest, said)
         self.assertEqual(self.web.asked.count(("GET", catalog.HISTORY_URL)), 1)
-        self.assertEqual([line for line in said if "listed" in line],
-                         ["  Windows Server 2022: 2 updates listed"])
+        self.assertEqual([line for line in said if "Microsoft's list" in line],
+                         ["  Windows Server 2022: 2 updates on Microsoft's list, 2 new"])
+        # At the next run both are known: the list is the same, and nothing on it is new.
+        said.clear()
+        self.some(browse.latest, said)
+        self.assertEqual([line for line in said if "Microsoft's list" in line],
+                         ["  Windows Server 2022: 2 updates on Microsoft's list, none new"])
         self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
         said.clear()
         self.some(browse.latest, said)
-        self.assertEqual([line for line in said if "Server" in line],
+        self.assertEqual([line for line in said if line.startswith("  Windows Server 2022")],
                          ["  Windows Server 2022: no route to host"])
 
 
@@ -1010,8 +1017,27 @@ class IndexTests(Server):
         self.serve_index("demo.dll", {"a" * 64: self.ENTRY})
         said: list[str] = []
         index.sync(self.cfg, self.db, log=said.append)
-        self.assertEqual(said, ["  demo.dll: 1 binaries, 3 updates",
-                                "  other.sys: other.sys is not in the Winbindex index"])
+        self.assertEqual(said, [
+            # The totals of the list, the first release of a version not being an update...
+            "  demo.dll        1 binary in      2 updates  (1 binary is new)",
+            "  other.sys: other.sys is not in the Winbindex index",
+            # ...then what the database did not have, the newest first.
+            "  New since the last run: 2 updates, 1 binary.\n"
+            "    2022-01-01  12345.6    KB2\n"
+            "    2021-09-14  20348.230  KB5005575",
+        ])
+        said.clear()
+        with unittest.mock.patch.object(index, "SHOWN", 1):  # too many to name them all
+            self.db.conn.execute("DELETE FROM updates")
+            index.sync(self.cfg, self.db, log=said.append)
+            self.assertEqual(said[-1], "  New since the last run: 2 updates, 0 binaries.\n"
+                                       "    2022-01-01  12345.6  KB2\n"
+                                       "    ... and 1 older one")
+        said.clear()
+        index.sync(self.cfg, self.db, log=said.append)  # the same list again
+        self.assertEqual(said, ["  demo.dll        1 binary in      2 updates",
+                                "  other.sys: other.sys is not in the Winbindex index",
+                                "  Nothing new since the last run."])
         binary = self.db.binary("a" * 64)
         self.assertEqual((binary["version"], binary["timestamp"], binary["image_size"]),
                          ("10.0.20348.1", 7, 0x9000))
@@ -1028,7 +1054,16 @@ class IndexTests(Server):
         self.serve_index("other.sys", {"b" * 64: self.ENTRY})
         said: list[str] = []
         index.sync(self.cfg, self.db, log=said.append)
-        self.assertEqual(said, ["  demo.dll: reset", "  other.sys: 1 binaries, 3 updates"])
+        self.assertEqual(said[:2], [
+            "  demo.dll: reset",
+            "  other.sys       1 binary in      2 updates  (1 binary is new)"])
+        self.assertEqual(said[2].splitlines()[0], "  New since the last run: 2 updates, 1 binary.")
+        # With no list at all, nothing is concluded: what went wrong was said.
+        self.web.pages[index.INDEX_URL.format(name="other.sys")] = requests.ConnectionError("reset")
+        said.clear()
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertEqual(said, ["  demo.dll: reset", "  other.sys: reset"])
+        self.serve_index("other.sys", {"b" * 64: self.ENTRY})
         self.web.asked.clear()
         index.sync(self.cfg, self.db, log=said.append, modules=["other.sys"])
         self.assertEqual(self.web.asked, [("GET", index.INDEX_URL.format(name="other.sys"))])
@@ -1090,6 +1125,38 @@ class SyncTests(Server):
             ("index.sync", {}), ("catalog.listing", {}),
             ("catalog.sync", {"only": {}, "listed": {"listed": []}}),
         ])
+
+    def test_an_update_says_what_it_reads_from_where_and_what_its_numbers_are(self):
+        # The lines of a step are numbers: what they count and where they come from is
+        # said above them, for nobody to have to look it up.
+        for run in (lambda log: sync.everything(self.cfg, self.db, log=log),
+                    lambda log: sync.some(self.cfg, self.db, lambda ups: [], log=log)):
+            said: list[str] = []
+            run(said.append)
+            windows, servers = said
+            self.assertEqual(windows.splitlines()[0], "Windows 10 and 11: reading which updates "
+                                                      "exist and which files they install...")
+            for words in ("Source: Winbindex (winbindex.m417z.com)", "the 2 files tracked in",
+                          'a "binary" is one', "how many updates install one of them",
+                          "Windows Server is not in Winbindex"):
+                self.assertIn(words, windows)
+            self.assertEqual(servers.splitlines()[0],
+                             "Windows Server: reading which updates exist...")
+            for words in ("the list Microsoft publishes", '"shared with Windows 10/11" counts',
+                          "from the Microsoft Update Catalog", '"new" is an update'):
+                self.assertIn(words, servers)
+            self.assertTrue(all(line.startswith("  ") for text in said
+                                for line in text.splitlines()[1:]))  # under their title
+        # Without a Server version in offsets.toml, nothing is said of them.
+        clients = replace(self.cfg, editions=tuple(
+            replace(e, catalog_title=None) for e in self.cfg.editions))
+        said = []
+        sync.everything(clients, self.db, log=said.append)
+        self.assertEqual((len(said), "Server" in said[0]), (1, False))
+        # One update completed when it is asked for is not an update of the database.
+        said = []
+        sync.some(self.cfg, self.db, lambda ups: [], refresh_index=False, log=said.append)
+        self.assertEqual(said, [])
 
 
 if __name__ == "__main__":

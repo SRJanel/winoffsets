@@ -135,6 +135,10 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
     return Result(sha256, "ok", "; ".join(notes) or None, pdb_ref, offsets, hash_verified)
 
 
+# How a binary came out, in the words of the progress line.
+STATES = {"unavailable": "not available", "no_pdb": "without a PDB", "error": "failed"}
+
+
 def resolve_all(
     cfg: Config, db: DB, *, retry: bool = False, workers: int = 6, log=print,
     only: set[str] | None = None,
@@ -173,8 +177,8 @@ def resolve_all(
             tally[result.state] = tally.get(result.state, 0) + 1
             if done % 25 == 0 or done == len(rows):
                 store.trim()
-                summary = ", ".join(f"{n} {s}" for s, n in sorted(tally.items()))
-                log(f"  {done}/{len(rows)}  ({summary})")
+                summary = ", ".join(f"{n} {STATES.get(s, s)}" for s, n in sorted(tally.items()))
+                log(f"  {done} of {len(rows)} done ({summary})")
     return tally
 
 

@@ -9,10 +9,42 @@ from .config import Config
 from .db import DB
 
 
+# What an update reads first, from where, and what the numbers on its lines are. It is
+# said with the lines, for nobody to have to look it up: one message, its first line
+# the title (all the TUI shows of it).
+INDEX = """\
+Windows 10 and 11: reading which updates exist and which files they install...
+  Source: Winbindex (winbindex.m417z.com), a public index of the files in the updates of
+  Windows 10 and 11. Its list is read for each of the {files} files tracked in offsets.toml.
+  A line gives, for one file, how many builds of it Winbindex lists (a "binary" is one
+  build of a file) and how many updates install one of them. These are the totals of
+  the index: what this run adds to the database is said beside them and at the end."""
+NO_SERVERS = """
+  Windows Server is not in Winbindex: its updates are read next, from Microsoft."""
+SERVERS = """\
+Windows Server: reading which updates exist...
+  Source: the list Microsoft publishes of the updates of each Server version
+  (learn.microsoft.com, "Windows Server release information").
+  An update on that list that Windows 10 or 11 got as well is known from Winbindex, with
+  its files: "shared with Windows 10/11" counts those. An update made for the Server
+  version alone is read from its package, downloaded from the Microsoft Update Catalog:
+  its files are not known before that. "new" is an update the database did not have."""
+
+
+def _intro(cfg: Config, log) -> bool:
+    """Say what the index is. Returns whether Windows Server versions are to be listed too."""
+    servers = any(e.catalog_title for e in cfg.editions)
+    log(INDEX.format(files=len(cfg.modules)) + (NO_SERVERS if servers else ""))
+    return servers
+
+
 def everything(cfg: Config, db: DB, *, retry: bool = False, workers: int = 6,
                resolve_offsets: bool = True, log=print) -> dict[str, int]:
     """Index every update and resolve every binary that needs it."""
+    servers = _intro(cfg, log)
     index.sync(cfg, db, log=log)
+    if servers:
+        log(SERVERS)
     catalog.sync(cfg, db, log=log)
     media.sync(cfg, db, log=log)
     if not resolve_offsets:
@@ -35,7 +67,10 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     """
     listed = None
     if refresh_index:
+        servers = _intro(cfg, log)
         index.sync(cfg, db, log=log)
+        if servers:
+            log(SERVERS)
         listed = catalog.listing(cfg, db, log=log)
     else:
         known = {r[0] for r in db.conn.execute("SELECT DISTINCT module FROM binaries")}

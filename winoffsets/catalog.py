@@ -273,7 +273,6 @@ def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Re
         found = listed_releases(edition.build, edition.history_url, session)
     else:
         found = releases(edition.build, session)
-    log(f"  {edition.name}: {len(found)} updates listed")
     db.conn.executemany("INSERT OR IGNORE INTO listed (label, kb) VALUES (?, ?)",
                         [(edition.label, r.kb) for r in found])
     db.conn.commit()
@@ -281,7 +280,15 @@ def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Re
         "SELECT u.kb FROM updates u WHERE u.line = ? AND u.label != ? "
         "AND EXISTS (SELECT 1 FROM update_files f WHERE f.update_id = u.id)",
         (edition.line, edition.label))}
-    return [r for r in found if r.kb not in indexed]  # the index already has those
+    own = [r for r in found if r.kb not in indexed]  # the index already has the others
+    known = {r[0] for r in db.conn.execute(
+        "SELECT kb FROM updates WHERE line = ?", (edition.line,))}
+    new = sum(r.kb not in known for r in found)
+    shared = len(found) - len(own)
+    log(f"  {edition.name}: {_count(len(found), 'update', 'updates')} on Microsoft's list"
+        + (f", {shared} shared with Windows 10/11" if shared else "")
+        + (f", {new} new" if new else ", none new"))
+    return own
 
 
 def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | None = None,

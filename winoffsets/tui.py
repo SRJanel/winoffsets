@@ -516,8 +516,9 @@ class Tui(App):
 
     # Workers use their own DB connection: SQLite connections are per-thread.
 
-    def _log(self, line: str) -> None:
-        self.call_from_thread(self.say, line.strip(), "busy")
+    def _log(self, text: str) -> None:
+        # A step explains itself over several lines: its first one is what it is doing.
+        self.call_from_thread(self.say, (text.strip().splitlines() or [""])[0], "busy")
 
     @work(thread=True)
     def _pull(self, update: browse.Update, with_pdb: bool) -> None:

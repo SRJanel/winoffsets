@@ -400,7 +400,7 @@ class ResolveAllTests(Resolving):
         self.assertEqual(tally, {"ok": 1, "unavailable": 2})
         self.assertEqual((said[0], said[-1]),
                          ("Resolving 3 new binaries (reading offsets from Microsoft's PDB "
-                          "files)...", "  3/3  (1 ok, 2 unavailable)"))
+                          "files)...", "  3 of 3 done (1 ok, 2 not available)"))
         # One that is read again, after a change of offsets.toml, is not a new one.
         self.db.conn.execute("UPDATE binaries SET digest = 'of before' WHERE sha256 = ?",
                              (self.sha,))
