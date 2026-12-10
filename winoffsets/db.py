@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS package_scans (   -- update packages already searched
     module    TEXT NOT NULL,
     PRIMARY KEY (update_id, module)
 );
+CREATE TABLE IF NOT EXISTS listed (          -- the updates Microsoft lists for a Server version
+    label TEXT NOT NULL,                     -- label of that version
+    kb    TEXT NOT NULL,
+    PRIMARY KEY (label, kb)
+);
 CREATE INDEX IF NOT EXISTS idx_updates_line ON updates(line, ubr);
 CREATE INDEX IF NOT EXISTS idx_files_module ON update_files(module);
 """

@@ -203,12 +203,19 @@ def _register(
 
 
 def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Release]:
-    """The updates Microsoft lists for *edition*, less those the index gave with their files."""
+    """The updates Microsoft lists for *edition*, less those the index gave with their files.
+
+    The whole list is kept: it is what tells which updates of a client version
+    are updates of this Server version too.
+    """
     if edition.history_url:
         found = listed_releases(edition.build, edition.history_url, session)
     else:
         found = releases(edition.build, session)
     log(f"  {edition.name}: {len(found)} updates listed")
+    db.conn.executemany("INSERT OR IGNORE INTO listed (label, kb) VALUES (?, ?)",
+                        [(edition.label, r.kb) for r in found])
+    db.conn.commit()
     indexed = {r[0] for r in db.conn.execute(
         "SELECT u.kb FROM updates u WHERE u.line = ? AND u.label != ? "
         "AND EXISTS (SELECT 1 FROM update_files f WHERE f.update_id = u.id)",

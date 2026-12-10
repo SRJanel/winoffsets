@@ -19,7 +19,6 @@ class Edition:
     name: str
     build: int  # build number winver reports, e.g. 19045
     line: int  # build number the binaries carry, e.g. 19041
-    aliases: tuple[str, ...] = ()
     catalog_title: str | None = None  # set: not in Winbindex, use the Update Catalog
     history_url: str | None = None  # update-history page, when not on the default one
     released: str = ""  # first day this build number existed, when it shares a line
@@ -99,7 +98,7 @@ _KEYS = {
     "the file": {"settings": dict, "editions": list, "modules": dict},
     "[settings]": {"database": str, "cache_dir": str, "cache_limit_gb": (int, float)},
     "[[editions]]": {
-        "label": str, "name": str, "build": int, "line": int, "aliases": list,
+        "label": str, "name": str, "build": int, "line": int,
         "catalog_title": str, "history_url": str, "released": str, "media": str,
     },
     "a module": {"symbols": list, "fields": list, "scan": list},
@@ -195,7 +194,6 @@ def _config(root: Path, raw: dict) -> Config:
             name=e["name"],
             build=e["build"],
             line=e.get("line", e["build"]),
-            aliases=tuple(_names(f"[[editions]] {e['label']}", "aliases", e)),
             catalog_title=e.get("catalog_title"),
             history_url=e.get("history_url"),
             released=e.get("released", ""),

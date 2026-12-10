@@ -46,10 +46,9 @@ line  = 26100
 released = "2025-09-30"
 
 [[editions]]
-label   = "11-24H2"
-name    = "Windows 11 24H2"
-build   = 26100
-aliases = ["Server 2025"]
+label = "11-24H2"
+name  = "Windows 11 24H2"
+build = 26100
 
 [[editions]]
 label = "11-23H2"
@@ -77,7 +76,9 @@ catalog_title = "server operating system"
 media         = "https://software-static.download.prss.microsoft.com/sg/download/20348.169.210806-2348.fe_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso"
 
 # Servers that share a client line: the index covers the updates both receive,
-# the ones released for the server only are read from their packages.
+# the ones released for the server only are read from their packages. Which
+# updates both receive is read from Microsoft's list for the server, and such
+# an update is named after both: "Windows 10 1809 / Server 2019".
 [[editions]]
 label         = "server-2025"
 name          = "Windows Server 2025"
@@ -154,10 +155,9 @@ name  = "Windows 10 1903"
 build = 18362
 
 [[editions]]
-label   = "1809"
-name    = "Windows 10 1809"
-build   = 17763
-aliases = ["Server 2019"]
+label = "1809"
+name  = "Windows 10 1809"
+build = 17763
 
 [[editions]]
 label = "1803"
@@ -175,10 +175,9 @@ name  = "Windows 10 1703"
 build = 15063
 
 [[editions]]
-label   = "1607"
-name    = "Windows 10 1607"
-build   = 14393
-aliases = ["Server 2016"]
+label = "1607"
+name  = "Windows 10 1607"
+build = 14393
 
 [[editions]]
 label = "1511"

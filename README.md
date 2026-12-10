@@ -130,6 +130,7 @@ What the output tells you besides the values:
 | You see | It means |
 |---|---|
 | `Same update and files: ...` | Those build numbers are one and the same update. Windows 10 2004 to 22H2 share their binaries, and so do 1903/1909, 11 22H2/23H2 and 11 24H2/25H2/26H2. |
+| `Windows 10 1809 / Server 2019` | Both versions get this update: it is on the list Microsoft publishes for the Server version. Server 2016, 2019 and 2025 have the build number of a client version, but they do not get all of its updates, and some are for them alone. An update is named after the versions that get it: 26100.10248 is `Windows 11 24H2 - 26H2`, 26100.34029 is `Windows Server 2025`. |
 | A file version below the build | The update did not rebuild that file. 19045.5965 runs `wdigest.dll` 10.0.19041.5915. |
 | `[this update does not replace it; file from ...]` | The update does not contain the file. What is on disk is the one from the earlier update named, or from the installation media. |
 | `[read from a twin file with another version number]` | See [Twin files](#twin-files). |
@@ -271,7 +272,7 @@ symbols = [
 ```
 $ winoffsets 26100.4351 -n LsapCreateLsaLogonSession
 Resolving what is missing for this update...
-26100.4351  KB5063060  2025-06-11  Windows 11 24H2 - 26H2 / Server 2025
+26100.4351  KB5063060  2025-06-11  Windows 11 24H2 - 26H2
 
 lsasrv.dll  10.0.26100.4343
   LsapCreateLsaLogonSession                    0x10D24      pdb

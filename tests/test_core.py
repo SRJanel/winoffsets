@@ -116,7 +116,7 @@ class ConfigTests(Fixture):
             (('"_S.Member"', '"Member"'), f"{module}: field 'Member' must be written Struct.Member"),
             (('build = 19045', 'build = "19045"'), "[[editions]] 22H2: build must be a whole number"),
             (('build = 19041\n[modules', 'bild = 19041\n[modules'),
-             "[[editions]] 2004: unknown key 'bild'. Known: label, name, build, line, aliases, "
+             "[[editions]] 2004: unknown key 'bild'. Known: label, name, build, line, "
              "catalog_title, history_url, released, media"),
             (('label = "2004"\n', ''), "[[editions]]: label is missing"),
         ):
@@ -399,10 +399,14 @@ class BrowseTests(Fixture):
 
 
     def test_latest_is_the_newest_update_of_each_version(self):
-        mk = lambda i, ubr, date, ed: browse.Update(i, 19041, ubr, f"KB{i}", "x", date, ed, "")
+        mk = lambda i, ubr, date, *versions: browse.Update(
+            i, 19041, ubr, f"KB{i}", "x", date, "", "", versions)
         ups = [mk(1, 100, "2024-01-01", "A"), mk(2, 200, "2024-02-01", "A"),
                mk(3, 50, "2023-01-01", "B"), mk(4, None, "", "A")]
         self.assertEqual(sorted(u.id for u in browse.latest(ups)), [2, 3])
+        # An update that two versions get is the newest of both, and is given once.
+        ups.append(mk(5, 300, "2024-03-01", "A", "B"))
+        self.assertEqual([u.id for u in browse.latest(ups)], [5])
 
     def test_resolving_only_the_binaries_of_one_update(self):
         shas = browse.binaries_of(self.cfg, self.db, self.find("KB3"))

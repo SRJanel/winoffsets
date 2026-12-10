@@ -447,7 +447,42 @@ class SharedLineTests(Catalog):
         mine, shared = browse.search(browse.list_updates(self.cfg, self.db), "26100")
         self.assertEqual((mine.kb, mine.edition, browse.builds(self.cfg, mine)),
                          ("KB5046617", "Windows Server 2025", ["26100.2314"]))
-        self.assertEqual((shared.kb, shared.edition), ("KB5044284", "Windows 11 24H2"))
+        self.assertEqual((shared.kb, shared.edition),
+                         ("KB5044284", "Windows 11 24H2 / Server 2025"))
+
+    def test_an_update_is_named_after_the_versions_that_get_it_and_found_by_them(self):
+        # Microsoft lists KB5044284 and KB5046617 for the server. The index has the first,
+        # and a later update of the client version that the server does not get.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        for ubr, kb, date in ((2033, "KB5044284", "2024-10-08"), (2454, "KB5046740", "2024-11-21")):
+            self.db.link(self.db.upsert_update(26100, ubr, kb, "11-24H2", date),
+                         "demo.dll", "a" * 64)
+        self.sync(only={26100: {"KB5046617"}})
+        updates = browse.list_updates(self.cfg, self.db)
+        self.assertEqual({u.kb: u.edition for u in updates}, {
+            "KB5044284": "Windows 11 24H2 / Server 2025",
+            "KB5046617": "Windows Server 2025",
+            "KB5046740": "Windows 11 24H2",
+        })
+        found = lambda text: sorted(u.kb for u in browse.search(updates, text))  # noqa: E731
+        self.assertEqual(found("server 2025"), ["KB5044284", "KB5046617"])
+        self.assertEqual(found("windows 11 24h2"), ["KB5044284", "KB5046740"])
+        self.assertEqual(found("26100"), ["KB5044284", "KB5046617", "KB5046740"])
+        # The newest update of each version: here they are two different ones...
+        self.assertEqual(sorted(u.kb for u in browse.latest(updates)), ["KB5046617", "KB5046740"])
+        # ...and one alone when the newest is an update both get.
+        self.assertEqual([u.kb for u in browse.latest(updates[-1:])], ["KB5044284"])
+        # The line as a whole, as `history` names it, is the line of both.
+        self.assertEqual(browse.family_name(self.cfg, 26100), "Windows 11 24H2 / Server 2025")
+        self.assertEqual(browse.family_name(self.cfg, 20348), "Windows Server 2022")
+
+    def test_an_update_read_from_its_package_then_indexed_is_listed_once_under_one_kb(self):
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        for label in ("server-2025", "11-24H2"):  # the package was read before the index had it
+            self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", label, "2024-10-08"),
+                         "demo.dll", "a" * 64)
+        (only,) = browse.list_updates(self.cfg, self.db)
+        self.assertEqual((only.kb, only.label), ("KB5044284", "11-24H2"))
 
 
 class OwnHistoryPageTests(Catalog):

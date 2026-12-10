@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .config import Config
+from .config import Config, Edition
 from .db import DB
 from .pe import PE
 from .symsrv import NotAvailable, Store
@@ -27,6 +27,7 @@ class Update:
     released: str
     edition: str  # Windows versions the update applies to
     haystack: str  # lower-case text the search box matches against
+    versions: tuple[str, ...] = ()  # the same one by one: 'the newest of each' goes by these
 
     @property
     def build(self) -> str:
@@ -46,51 +47,70 @@ class ModuleView:
     stale: bool = False  # resolved before offsets.toml last changed for this module
 
 
+def _family(client: list[Edition], servers: list[Edition]) -> str:
+    """'Windows 10 2004 - 22H2' for client versions that share one servicing line;
+    the Server versions that get the same updates follow: 'Windows 10 1809 / Server 2019'."""
+    if not client:
+        return " / ".join(e.name for e in servers)
+    client = sorted(client, key=lambda e: e.build)
+    name = client[0].name
+    if len(client) > 1:
+        name += " - " + client[-1].name.split()[-1]
+    return " / ".join([name, *(e.name.removeprefix("Windows ") for e in servers)])
+
+
 def family_name(cfg: Config, line: int) -> str:
-    """'Windows 10 2004 - 22H2' for editions that share one servicing line."""
-    family = sorted(cfg.editions_for_line(line), key=lambda e: e.build)
+    """Every version on one servicing line. An update is named by list_updates, after
+    the versions that get it: not every update of a line is for all of them."""
+    family = cfg.editions_for_line(line)
     if not family:
         return str(line)
-    # A server edition listed apart from its client line is named by the alias.
-    family = [e for e in family if not e.catalog_title] or family
-    name = family[0].name
-    if len(family) > 1:
-        name += " - " + family[-1].name.split()[-1]
-    aliases = [a for e in family for a in e.aliases]
-    return " / ".join([name, *aliases])
+    return _family([e for e in family if not e.catalog_title],
+                   [e for e in family if e.catalog_title])
 
 
 def list_updates(cfg: Config, db: DB) -> list[Update]:
+    # A Server version on the line of a client version gets some of its updates and not
+    # others: the ones Microsoft lists for it, as read by catalog.sync.
+    listed: dict[tuple[int, str], list[Edition]] = {}
+    for label, kb in db.conn.execute("SELECT label, kb FROM listed ORDER BY label"):
+        edition = cfg.edition(label)
+        if edition:
+            listed.setdefault((edition.line, kb), []).append(edition)
     updates = []
     for row in db.updates():
-        family = cfg.editions_for_line(row["line"])
         own = cfg.edition(row["label"])
-        words = [row["kb"], row["label"], row["released"] or "", str(row["line"])]
-        for e in family:
-            words += [e.name, e.label, *e.aliases]
+        words = [row["kb"], row["label"], row["released"] or ""]
+        versions: tuple[str, ...] = ()
         if row["ubr"] is None:
             # The release of one version: found by its own names and its own
             # build number (19045 for 22H2), not by those of its neighbours.
             name = own.name if own else row["label"]
-            words = [row["kb"], row["label"], row["released"] or "", "base media rtm",
-                     str(own.build if own else row["line"])]
-            words += [own.name, *own.aliases] if own else []
-        elif own and own.catalog_title and len(family) > 1:  # server-only update
-            name = own.name
-            words.append(f"{row['line']}.{row['ubr']}")
+            words += ["base media rtm", str(own.build if own else row["line"])]
+            words += [own.name] if own else []
         else:
-            name = family_name(cfg, row["line"])
-            words += [f"{b}.{row['ubr']}" for b in {row["line"], *(e.build for e in family)}]
+            if own and own.catalog_title:  # an update of the Server version alone
+                client, servers = [], [own]
+            else:
+                client = [e for e in cfg.editions_for_line(row["line"]) if not e.catalog_title]
+                servers = listed.get((row["line"], row["kb"]), [])
+            name = _family(client, servers) or str(row["line"])
+            versions = (*([_family(client, [])] if client else []),
+                        *(e.name for e in servers)) or (name,)
+            words.append(str(row["line"]))
+            for e in (*client, *servers):
+                words += [e.name, e.label]
+            words += [f"{b}.{row['ubr']}" for b in {row["line"], *(e.build for e in client)}]
         updates.append(
             Update(
                 row["id"], row["line"], row["ubr"], row["kb"], row["label"],
-                row["released"] or "", name, " | ".join(words).lower(),
+                row["released"] or "", name, " | ".join(words).lower(), versions,
             )
         )
-    return _merge_rereleases(db, updates)
+    return _merge_rereleases(db, updates, {e.label for e in cfg.editions if e.catalog_title})
 
 
-def _merge_rereleases(db: DB, updates: list[Update]) -> list[Update]:
+def _merge_rereleases(db: DB, updates: list[Update], servers: set[str]) -> list[Update]:
     """Show KBs that share a build and ship identical files as one row."""
     def files(update: Update) -> list:
         return db.conn.execute(
@@ -102,10 +122,12 @@ def _merge_rereleases(db: DB, updates: list[Update]) -> list[Update]:
     for update in updates:  # sorted, so same-build rows are adjacent
         last = merged[-1] if merged else None
         same = last and update.ubr is not None and (last.line, last.ubr) == (update.line, update.ubr)
-        if same and last.kb == update.kb and not (files(last) and files(update)):
-            # One update known twice: through the index, with its files, and as a
-            # Server update whose package gave nothing. The one with files is it.
-            keep, drop = (update, last) if files(update) else (last, update)
+        if same and last.kb == update.kb and (
+                not (files(last) and files(update)) or files(last) == files(update)):
+            # One update known twice: through the index, and as a Server update read from
+            # its package, which may have given nothing. The one with files is it; with
+            # the same files on both sides, the one of the index.
+            keep, drop = sorted((last, update), key=lambda u: (not files(u), u.label in servers))
             merged[-1] = replace(keep, haystack=f"{keep.haystack} | {drop.haystack}")
         elif same and files(last) == files(update):
             first, second = sorted((last, update), key=lambda u: u.released)
@@ -448,15 +470,17 @@ def label(cfg: Config, update: Update) -> str:
 
 
 def latest(updates: list[Update]) -> list[Update]:
-    """The newest update of each Windows version (or family of versions)."""
+    """The newest update of each Windows version (or family of versions).
+
+    One that several versions get is the newest of each of them, and is given once.
+    """
     newest: dict[str, Update] = {}
     for u in updates:
-        if u.ubr is not None and (
-            u.edition not in newest or (u.released, u.ubr) > (
-                newest[u.edition].released, newest[u.edition].ubr)
-        ):
-            newest[u.edition] = u
-    return list(newest.values())
+        for version in u.versions if u.ubr is not None else ():
+            best = newest.get(version)
+            if best is None or (u.released, u.ubr) > (best.released, best.ubr):
+                newest[version] = u
+    return list({u.id: u for u in newest.values()}.values())
 
 
 def binaries_of(cfg: Config, db: DB, updates: list[Update]) -> set[str]:
