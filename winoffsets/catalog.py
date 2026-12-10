@@ -10,6 +10,7 @@ import hashlib
 import html as htmllib
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,8 +100,13 @@ def package_url(kb: str, title_words: list[str], session: requests.Session) -> s
     return links[0]
 
 
-def download(url: str, dest: Path, session: requests.Session, attempts: int = 5) -> None:
-    """Download *url*, resuming where a dropped connection left off."""
+def download(url: str, dest: Path, session: requests.Session, attempts: int = 5,
+             progress=None) -> None:
+    """Download *url*, resuming where a dropped connection left off.
+
+    *progress* is called as the file arrives, with the bytes had so far and
+    the size of the whole file (0 when the server does not say it).
+    """
     dest.unlink(missing_ok=True)
     for attempt in range(attempts):
         have = dest.stat().st_size if dest.exists() else 0
@@ -110,9 +116,16 @@ def download(url: str, dest: Path, session: requests.Session, attempts: int = 5)
                 resp.raise_for_status()
                 if have and resp.status_code != 206:  # server ignored the range
                     have = 0
+                left = int(resp.headers.get("Content-Length") or 0)
+                total = have + left if left else 0
                 with dest.open("ab" if have else "wb") as f:
+                    if progress:
+                        progress(have, total)
                     for chunk in resp.iter_content(1 << 20):
                         f.write(chunk)
+                        have += len(chunk)
+                        if progress:
+                            progress(have, total)
             return
         except requests.RequestException:
             if attempt == attempts - 1:
@@ -136,9 +149,12 @@ def shipped_version(
 
 def _register(
     db: DB, store: Store, update_id: int, module: str, version: str, payload: bytes,
-    hints: dict[str, int],
+    hints: dict[str, int], tick=None,
 ) -> str:
     """Identify one extracted file, fetch it from the symbol server, and record it.
+
+    Returns "new" for a file the database did not have, "known" for one an
+    earlier update already brought, or else what went wrong, in words.
 
     Whatever happens, the update keeps a record of the file: one that could
     not be had is listed as such. Without a record the update would show the
@@ -154,7 +170,7 @@ def _register(
     elif (found := delta.target_of(payload)) is not None:
         timestamp, file_size = found
         target = (timestamp, file_size,
-                  store.locate(module, timestamp, file_size, hints.get(module, 0)))
+                  store.locate(module, timestamp, file_size, hints.get(module, 0), tick))
     if target is None:  # shipped, but which file it is cannot be told
         key = f"unreadable:{module}:{version}"
         db.upsert_binary(key, module, version, None, None, None)
@@ -199,7 +215,52 @@ def _register(
         (int(proven), sha256),
     )
     db.link(update_id, module, sha256, exact, version)
-    return "ok"
+    return "known" if known else "new"
+
+
+SAY_EVERY = 10  # seconds between two lines on how far a long step is
+
+
+def _downloading(log, name: str):
+    """What `download` calls to say the size of a package, then how far it is."""
+    said: float | None = None
+
+    def progress(have: int, total: int) -> None:
+        nonlocal said
+        now = time.monotonic()
+        size = f"{total / 1e6:,.0f} MB" if total else ""
+        if said is None:
+            log(f"  {name}: downloading the package{f' ({size})' if size else ''}...")
+        elif now - said >= SAY_EVERY and have != total:
+            log(f"  {name}: {have / 1e6:,.0f}{f' of {size}' if size else ' MB'} downloaded")
+        else:
+            return
+        said = now
+
+    return progress
+
+
+def _gaps(db: DB, edition: Edition) -> dict[str, int]:
+    """How much larger in memory than on disk the newest known file of each module is.
+
+    A package gives the size on disk of a file, and the symbol server files it
+    under its size in memory. The difference hardly changes from one update to
+    the next, and is several MB for a kernel: the search starts from it.
+    """
+    gaps: dict[str, int] = {}
+    for module, image_size, file_size in db.conn.execute(
+        "SELECT b.module, b.image_size, b.file_size FROM binaries b "
+        "JOIN update_files f ON f.sha256 = b.sha256 JOIN updates u ON u.id = f.update_id "
+        "WHERE u.line = ? AND b.image_size IS NOT NULL AND b.file_size IS NOT NULL "
+        "ORDER BY u.label = ?, u.released, u.ubr",  # the last one stays: this version's newest
+        (edition.line, edition.label),
+    ):
+        gaps[module] = image_size - ((file_size + 0xFFF) & ~0xFFF)
+    return gaps
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
 
 
 def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Release]:
@@ -228,7 +289,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
     session = requests.Session()
     store = Store(cfg.cache_dir, cfg.cache_limit_gb)
     work = cfg.cache_dir / ".packages"
-    hints: dict[str, int] = {}
+    hints = _gaps(db, edition)
     modules = set(cfg.modules)
     if found is None:
         found = _listed(db, edition, session, log)
@@ -242,7 +303,8 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         if modules - scanned:
             need_read += 1
     if need_read:
-        log(f"  {edition.name}: {need_read} to read from packages")
+        log(f"  {edition.name}: " + ("1 update to read from its package" if need_read == 1
+                                    else f"{need_read} updates to read from their packages"))
     failed = 0
     for release in found:
         update_id = db.upsert_update(
@@ -259,12 +321,18 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
             return
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
+        # A package is hundreds of MB, and its files are then looked for one by one:
+        # each step is said, for none of them to look like the program stopped.
+        name = f"{release.kb} ({edition.build}.{release.ubr})"
         try:
             package = work / f"{release.kb}.msu"
-            download(package_url(release.kb, [edition.catalog_title], session), package, session)
+            log(f"  {name}: looking for its package in the Microsoft Update Catalog...")
+            url = package_url(release.kb, [edition.catalog_title], session)
+            download(url, package, session, progress=_downloading(log, name))
+            log(f"  {name}: unpacking the package...")
             files = msu.module_files(package, work, todo)
         except Exception as exc:  # one bad package must not stop the others
-            log(f"  {release.kb}: {type(exc).__name__}: {exc}")
+            log(f"  {name}: {type(exc).__name__}: {exc}")
             db.conn.commit()
             failed += 1
             if failed == 3:
@@ -278,14 +346,34 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
             shutil.rmtree(work, ignore_errors=True)
         failed = 0
         problems = []
+        new = known = 0
+        if files:
+            # The package says which files the update installs, mostly as differences
+            # from earlier ones: the files themselves are had from the symbol server.
+            log(f"  {name}: getting {_count(len(files), 'file', 'files')} "
+                "from Microsoft's symbol server...")
+        said = time.monotonic()
+        done, module = 0, ""
+
+        def tick() -> None:  # before each file, and as the search for one goes on
+            nonlocal said
+            if time.monotonic() - said >= SAY_EVERY:
+                said = time.monotonic()
+                log(f"  {name}: {done} of {len(files)} files done, looking for {module}")
+
         try:
-            for module, (version, payload) in sorted(files.items()):
-                outcome = _register(db, store, update_id, module, version, payload, hints)
-                if outcome != "ok":
+            for done, (module, (version, payload)) in enumerate(sorted(files.items())):
+                tick()
+                outcome = _register(db, store, update_id, module, version, payload, hints, tick)
+                if outcome == "new":
+                    new += 1
+                elif outcome == "known":
+                    known += 1
+                else:
                     problems.append(f"{module} {outcome}")
         except (NotAvailable, OSError) as exc:  # no answer: the package is read again next time
             db.conn.rollback()
-            log(f"  {release.kb}: {exc}")
+            log(f"  {name}: {exc}")
             continue
         db.conn.executemany(
             "INSERT OR IGNORE INTO package_scans (update_id, module) VALUES (?, ?)",
@@ -293,8 +381,12 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         )
         db.conn.commit()
         store.trim()
-        note = f" ({'; '.join(problems)})" if problems else ""
-        log(f"  {release.kb} .{release.ubr}: {len(files)} of {len(todo)} modules{note}")
+        # New binaries are the ones whose offsets are still to be read. A file the
+        # update leaves as an earlier update had it is known, with its offsets.
+        counts = ", ".join(c for c in (new and _count(new, "new binary", "new binaries"),
+                                       known and f"{known} already known") if c)
+        note = (f": {counts}" if counts else "") + (f" ({'; '.join(problems)})" if problems else "")
+        log(f"  {name}: {len(files)} of {len(todo)} modules found{note}")
 
 
 def listing(cfg: Config, db: DB, log=print) -> dict[str, list[Release]]:

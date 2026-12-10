@@ -119,7 +119,7 @@ class RegisterTests(Server):
     def test_a_whole_file_that_the_server_has_too_is_proven(self):
         image = self.image("10.0.20348.261")
         sha = self.serve(image)
-        self.assertEqual(self.register(image), "ok")
+        self.assertEqual(self.register(image), "new")
         row = self.recorded()
         self.assertEqual((row["sha256"], row["version"], row["timestamp"], row["image_size"],
                           row["file_size"], row["verified"], row["exact"], row["shipped_version"]),
@@ -128,7 +128,7 @@ class RegisterTests(Server):
 
     def test_a_twin_on_the_server_takes_the_version_the_package_names(self):
         sha = self.serve(self.image("10.0.20348.288"))  # same key, stamped with a later version
-        self.assertEqual(self.register(self.image("10.0.20348.261")), "ok")
+        self.assertEqual(self.register(self.image("10.0.20348.261")), "new")
         row = self.recorded()
         self.assertEqual((row["sha256"], row["version"], row["verified"], row["exact"]),
                          (sha, "10.0.20348.261", 0, 0))
@@ -143,9 +143,11 @@ class RegisterTests(Server):
 
     def test_the_earliest_version_known_for_a_file_is_kept(self):
         self.serve(self.image("10.0.20348.288"))
-        self.register(self.image("10.0.20348.261"), "10.0.20348.261")
+        self.assertEqual(self.register(self.image("10.0.20348.261"), "10.0.20348.261"), "new")
         later = self.db.upsert_update(20348, 320, "KB5007205", "server-2022", "2021-11-09")
-        self.register(self.image("10.0.20348.320"), "10.0.20348.320", later)
+        # The same file again, in a later update: the database has it already.
+        self.assertEqual(self.register(self.image("10.0.20348.320"), "10.0.20348.320", later),
+                         "known")
         self.assertEqual(self.recorded()["version"], "10.0.20348.261")
         self.assertEqual(self.files_of(later)["demo.dll"]["shipped_version"], "10.0.20348.320")
 
@@ -153,7 +155,7 @@ class RegisterTests(Server):
         image = self.image("10.0.20348.261")
         sha = self.serve(image)
         patch = builders.pa30(self.STAMP, len(image), hashlib.md5(image).digest())
-        self.assertEqual(self.register(patch), "ok")
+        self.assertEqual(self.register(patch), "new")
         row = self.recorded()
         self.assertEqual((row["sha256"], row["verified"], row["exact"]), (sha, 1, 1))
         # The gap between the size on disk and the size in memory is where the next search starts.
@@ -237,8 +239,9 @@ class Catalog(Server):
 
         self.downloaded: list[str] = []
 
-        def download(url, dest, session):
+        def download(url, dest, session, progress=None):
             self.downloaded.append(url)
+            progress(0, 334_000_000)  # as the real one does when the server answers
             dest.write_bytes(b"package")
 
         def module_files(package, work, modules):
@@ -273,9 +276,16 @@ class CatalogSyncTests(Catalog):
         self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image)}}
         self.assertEqual(self.sync(), [
             "  Windows Server 2022: 2 updates listed",
-            "  Windows Server 2022: 2 to read from packages",
-            "  KB5005575 .230: 1 of 2 modules",
-            "  KB5006699 .288: 0 of 2 modules",
+            "  Windows Server 2022: 2 updates to read from their packages",
+            "  KB5005575 (20348.230): looking for its package in the Microsoft Update Catalog...",
+            "  KB5005575 (20348.230): downloading the package (334 MB)...",
+            "  KB5005575 (20348.230): unpacking the package...",
+            "  KB5005575 (20348.230): getting 1 file from Microsoft's symbol server...",
+            "  KB5005575 (20348.230): 1 of 2 modules found: 1 new binary",
+            "  KB5006699 (20348.288): looking for its package in the Microsoft Update Catalog...",
+            "  KB5006699 (20348.288): downloading the package (334 MB)...",
+            "  KB5006699 (20348.288): unpacking the package...",
+            "  KB5006699 (20348.288): 0 of 2 modules found",
         ])
         first = self.update("KB5005575")
         self.assertEqual((first["line"], first["ubr"], first["label"], first["released"]),
@@ -305,8 +315,8 @@ class CatalogSyncTests(Catalog):
     def test_a_package_that_cannot_be_read_is_reported_and_read_again_next_time(self):
         self.packages = {"KB5005575": OSError("7z could not extract KB5005575.msu")}
         said = self.sync()
-        self.assertIn("  KB5005575: OSError: 7z could not extract KB5005575.msu", said)
-        self.assertIn("  KB5006699 .288: 0 of 2 modules", said)  # the others go on
+        self.assertIn("  KB5005575 (20348.230): OSError: 7z could not extract KB5005575.msu", said)
+        self.assertIn("  KB5006699 (20348.288): 0 of 2 modules found", said)  # the others go on
         self.assertEqual(self.read_modules(self.update("KB5005575")["id"]), set())
         self.read.clear()
         self.sync()
@@ -314,8 +324,71 @@ class CatalogSyncTests(Catalog):
 
     def test_a_file_that_could_not_be_identified_is_named_on_the_line_of_its_update(self):
         self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", msu.UNREADABLE)}}
-        self.assertIn("  KB5005575 .230: 1 of 2 modules (demo.dll could not be read from the package)",
-                      self.sync())
+        self.assertIn("  KB5005575 (20348.230): 1 of 2 modules found "
+                      "(demo.dll could not be read from the package)", self.sync())
+
+    def test_a_file_an_earlier_update_brought_is_counted_apart_from_the_new_ones(self):
+        # What is resolved afterwards is the new binaries: the line of each update
+        # gives their number, so that the two add up.
+        image, other = self.image(), self.image("10.0.20348.288", self.STAMP + 1)
+        self.serve(image)
+        self.serve(other, "other.sys")
+        self.packages = {
+            "KB5005575": {"demo.dll": ("10.0.20348.230", image)},
+            "KB5006699": {"demo.dll": ("10.0.20348.288", image),  # not rebuilt since
+                          "other.sys": ("10.0.20348.288", other)},
+        }
+        said = self.sync()
+        self.assertIn("  KB5005575 (20348.230): 1 of 2 modules found: 1 new binary", said)
+        self.assertIn("  KB5006699 (20348.288): getting 2 files from Microsoft's symbol server...",
+                      said)
+        self.assertEqual(said[-1], "  KB5006699 (20348.288): 2 of 2 modules found: "
+                                   "1 new binary, 1 already known")
+        waiting = self.db.pending({name: m.digest for name, m in self.cfg.modules.items()})
+        self.assertEqual(len(waiting), 2)  # one for each update
+
+    def test_a_long_search_of_the_symbol_server_says_how_far_it_is(self):
+        image, other = self.image(), self.image(stamp=self.STAMP + 1)
+        self.serve(image)
+        self.serve(other, "other.sys")
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image),
+                                       "other.sys": ("10.0.20348.230", other)}}
+        with unittest.mock.patch.object(catalog, "SAY_EVERY", 0):  # as if each file took long
+            said = self.sync()
+        at = said.index("  KB5005575 (20348.230): getting 2 files from Microsoft's symbol server...")
+        self.assertEqual(said[at + 1:], [
+            "  KB5005575 (20348.230): 0 of 2 files done, looking for demo.dll",
+            "  KB5005575 (20348.230): 1 of 2 files done, looking for other.sys",
+            "  KB5005575 (20348.230): 2 of 2 modules found: 2 new binaries",
+            *said[-4:],  # the other update
+        ])
+        # A file that is searched for says so as the search goes on: here it is not there.
+        self.db.conn.execute("DELETE FROM package_scans")
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230",
+                                                    builders.pa30(self.STAMP + 2, 0x800))}}
+        with unittest.mock.patch.object(catalog, "SAY_EVERY", 0):
+            said = self.sync(only={20348: {"KB5005575"}})
+        waiting = "  KB5005575 (20348.230): 0 of 1 files done, looking for demo.dll"
+        self.assertGreater(said.count(waiting), 2)  # at the start, then after each group of sizes
+        self.assertEqual(said[-1], "  KB5005575 (20348.230): 1 of 2 modules found "
+                                   "(demo.dll not on the symbol server)")
+
+    def test_the_search_for_a_file_starts_where_the_same_module_was_found_before(self):
+        # A kernel is several MB larger in memory than on disk. Searched from its size on
+        # disk, it is found after hundreds of requests; from where the one before was, at once.
+        first = self.image()  # 0x9000 in memory, less than a page on disk: 0x8000 more
+        self.serve(first)
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", first)}}
+        self.sync(only={20348: {"KB5005575"}})
+        later = builders.pe(timestamp=self.STAMP + 1, image_size=0x20000 + 0x8000)
+        self.serve(later)
+        self.packages["KB5006699"] = {"demo.dll": ("10.0.20348.288", builders.pa30(
+            self.STAMP + 1, 0x20000, hashlib.md5(later).digest()))}
+        self.web.asked.clear()
+        self.sync()  # another run: what it starts from is what the database knows
+        self.assertEqual(len([1 for method, _ in self.web.asked if method == "HEAD"]), 8)
+        self.assertEqual(self.files_of(self.update("KB5006699")["id"])["demo.dll"]["sha256"],
+                         hashlib.sha256(later).hexdigest())
 
     def test_a_symbol_server_that_does_not_answer_leaves_the_package_to_be_read_again(self):
         self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230",
@@ -324,7 +397,7 @@ class CatalogSyncTests(Catalog):
         self.web.pages[catalog.HISTORY_URL] = self.HISTORY
         with unittest.mock.patch.object(symsrv.time, "sleep"):
             said = self.sync()
-        self.assertIn("  KB5005575: demo.dll: symbol server did not answer", said)
+        self.assertIn("  KB5005575 (20348.230): demo.dll: symbol server did not answer", said)
         self.assertEqual([u["kb"] for u in self.db.updates()], ["KB5006699"])  # nothing kept of it
         self.read.clear()
         self.web.otherwise = builders.Reply(status=404)
@@ -339,7 +412,7 @@ class CatalogSyncTests(Catalog):
         address = f"{symsrv.SERVER}/demo.dll/{self.STAMP:08X}9000/demo.dll"
         self.web.pages[address] = requests.ConnectionError("connection reset")
         said = self.sync()
-        self.assertIn("  KB5005575: network error: connection reset", said)
+        self.assertIn("  KB5005575 (20348.230): network error: connection reset", said)
         self.assertEqual([u["kb"] for u in self.db.updates()], ["KB5006699"])
         self.read.clear()
         sha = self.serve(image)
@@ -440,7 +513,7 @@ class SharedLineTests(Catalog):
                      "demo.dll", "a" * 64)
         said = self.sync(only={26100: {"KB5044284", "KB5046617"}})
         self.assertEqual(said[:2], ["  Windows Server 2025: 2 updates listed",
-                                    "  Windows Server 2025: 1 to read from packages"])
+                                    "  Windows Server 2025: 1 update to read from its package"])
         self.assertEqual([kb for kb, _ in self.read], ["KB5046617"])
         self.assertEqual(self.update("KB5046617")["label"], "server-2025")
         # An update of the server alone is named and numbered as such; the other one is shared.
@@ -680,6 +753,45 @@ class DownloadTests(unittest.TestCase):
         with self.assertRaises(requests.ConnectionError):
             catalog.download(self.URL, self.dest, web, attempts=3)
         self.assertEqual(len(web.asked), 3)
+
+    def test_it_tells_how_much_it_has_of_how_much(self):
+        told: list[tuple[int, int]] = []
+        sized = lambda body, **more: builders.Reply(  # noqa: E731
+            body, headers={"Content-Length": str(len(body))}, **more)
+        catalog.download(self.URL, self.dest, self.web(sized(b"package")),
+                         progress=lambda *at: told.append(at))
+        self.assertEqual(told, [(0, 7), (7, 7)])
+        # Resumed, the size is still that of the whole file.
+        told.clear()
+        web = self.web(builders.Cut(b"first ", headers={"Content-Length": "12"}),
+                       sized(b"second", status=206))
+        catalog.download(self.URL, self.dest, web, progress=lambda *at: told.append(at))
+        self.assertEqual(told, [(0, 12), (6, 12), (6, 12), (12, 12)])
+        # A server that does not give the size: 0 stands for it.
+        told.clear()
+        catalog.download(self.URL, self.dest, self.web(b"package"),
+                         progress=lambda *at: told.append(at))
+        self.assertEqual(told, [(0, 0), (7, 0)])
+
+    def test_what_is_said_of_a_download_is_its_size_then_how_far_it_is_now_and_then(self):
+        def said_of(total: int) -> list[str]:
+            said: list[str] = []
+            clock = iter((0, 3, 12, 13, 30))  # seconds, at each piece that arrives
+            with unittest.mock.patch.object(catalog.time, "monotonic", lambda: next(clock)):
+                progress = catalog._downloading(said.append, "KB1 (20348.1)")
+                for have in (0, 50_000_000, 200_000_000, 210_000_000, 334_000_000):
+                    progress(have, total)
+            return said
+
+        self.assertEqual(said_of(334_000_000), [
+            "  KB1 (20348.1): downloading the package (334 MB)...",
+            "  KB1 (20348.1): 200 of 334 MB downloaded",  # ten seconds later, not at each piece
+        ])  # the end is not said: the next step is
+        self.assertEqual(said_of(0), [
+            "  KB1 (20348.1): downloading the package...",
+            "  KB1 (20348.1): 200 MB downloaded",
+            "  KB1 (20348.1): 334 MB downloaded",
+        ])
 
 
 class PackageReadingTests(unittest.TestCase):

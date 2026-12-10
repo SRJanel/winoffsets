@@ -150,7 +150,11 @@ def resolve_all(
     tally: dict[str, int] = {}
     if not rows:
         return tally
-    log(f"Resolving {len(rows)} binaries...")
+    # Most often they are all new: the files of updates just listed. Others are
+    # ones to read again, after a change of offsets.toml or a failure.
+    which = "new " if all(r["state"] == "new" for r in rows) else ""
+    what = "binary" if len(rows) == 1 else "binaries"
+    log(f"Resolving {len(rows)} {which}{what} (reading offsets from Microsoft's PDB files)...")
     with ThreadPoolExecutor(workers) as pool:
         futures = {
             pool.submit(resolve_binary, store, cfg.modules[r["module"]], r): r for r in rows

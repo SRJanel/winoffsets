@@ -399,7 +399,15 @@ class ResolveAllTests(Resolving):
         tally = resolve.resolve_all(self.cfg, self.db, workers=2, log=said.append)
         self.assertEqual(tally, {"ok": 1, "unavailable": 2})
         self.assertEqual((said[0], said[-1]),
-                         ("Resolving 3 binaries...", "  3/3  (1 ok, 2 unavailable)"))
+                         ("Resolving 3 new binaries (reading offsets from Microsoft's PDB "
+                          "files)...", "  3/3  (1 ok, 2 unavailable)"))
+        # One that is read again, after a change of offsets.toml, is not a new one.
+        self.db.conn.execute("UPDATE binaries SET digest = 'of before' WHERE sha256 = ?",
+                             (self.sha,))
+        said.clear()
+        resolve.resolve_all(self.cfg, self.db, workers=2, log=said.append)
+        self.assertEqual(said[0],
+                         "Resolving 1 binary (reading offsets from Microsoft's PDB files)...")
         stored = self.db.binary(self.sha)
         self.assertEqual((stored["state"], stored["digest"], stored["verified"], stored["pdb_guid"]),
                          ("ok", self.cfg.modules["demo.dll"].digest, 1, self.GUID))
@@ -613,20 +621,29 @@ class StoreTests(unittest.TestCase):
         there = f"{symsrv.SERVER}/demo.dll/5A820AF0{0xB000:x}/demo.dll"
         self.web.pages[there] = b""
         self.assertEqual(self.store.locate("demo.dll", 0x5A820AF0, 0x8200), 0xB000)
-        # 0x8200 bytes on disk make 0x9000 in memory at least: the sizes nearest to that are
-        # asked first, 64 at a time, and the search stops with the group that has the file.
+        # 0x8200 bytes on disk make 0x9000 in memory at least: the eight sizes nearest to
+        # that are asked first, and the search stops with the group that has the file.
         self.assertEqual({method for method, _ in self.web.asked}, {"HEAD"})
-        self.assertEqual(sorted(self.sizes_asked()), list(range(0x1000, 0x41000, 0x1000)))
+        self.assertEqual(sorted(self.sizes_asked()), list(range(0x5000, 0xD000, 0x1000)))
+        # Further away, the sizes are asked 64 at a time.
         self.web.asked.clear()
         del self.web.pages[there]
+        self.web.pages[there.replace(f"{0xB000:x}", f"{0x20000:x}")] = b""
+        ticks: list[int] = []
+        self.assertEqual(self.store.locate("demo.dll", 0x5A820AF0, 0x8200,
+                                           tick=lambda: ticks.append(len(self.web.asked))), 0x20000)
+        self.assertEqual(sorted(self.sizes_asked()), list(range(0x1000, 0x49000, 0x1000)))
+        self.assertEqual(ticks, [8])  # said once the first group had nothing
+        self.web.asked.clear()
+        self.web.pages.clear()
         self.assertIsNone(self.store.locate("demo.dll", 0x5A820AF0, 0x8200))
         # Every size up to 1 MB above, and none below one page: there is no such image.
         self.assertEqual(sorted(self.sizes_asked()), list(range(0x1000, 0x9000 + 0x100000, 0x1000)))
 
     def test_the_search_starts_where_the_previous_file_was_found(self):
         self.store.locate("demo.dll", 0x5A820AF0, 0x8200, hint=0x30000)
-        first = self.sizes_asked()[:64]
-        self.assertLessEqual(max(abs(size - 0x39000) for size in first), 32 * 0x1000)
+        first = self.sizes_asked()[:8]
+        self.assertLessEqual(max(abs(size - 0x39000) for size in first), 4 * 0x1000)
 
     def test_a_server_that_does_not_answer_is_not_taken_for_a_missing_file(self):
         self.web.otherwise = requests.ConnectionError("down")

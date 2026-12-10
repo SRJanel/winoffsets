@@ -48,12 +48,14 @@ class Store:
         self._download(f"{SERVER}/{module}/{key}/{module}", path)
         return path
 
-    def locate(self, module: str, timestamp: int, file_size: int, hint: int = 0) -> int | None:
+    def locate(self, module: str, timestamp: int, file_size: int, hint: int = 0,
+               tick=None) -> int | None:
         """Find the image size the symbol server files a binary under.
 
         Only the timestamp and file size are known (from a delta header), so
         page-aligned sizes around the file size are probed, closest to
-        ``file_size + hint`` first.
+        ``file_size + hint`` first: a few, which a good hint makes enough,
+        then 64 at a time. *tick* is called after each group that had nothing.
         """
         base = (file_size + 0xFFF) & ~0xFFF
         span = 0xA00000 if file_size > 4 << 20 else 0x100000  # kernels have large BSS
@@ -82,11 +84,15 @@ class Store:
             raise NotAvailable(f"{module}: symbol server did not answer")
 
         with ThreadPoolExecutor(16) as pool:
-            for start in range(0, len(sizes), 64):
-                batch = sizes[start : start + 64]
+            start = 0
+            while start < len(sizes):
+                batch = sizes[start : start + (64 if start else 8)]
+                start += len(batch)
                 hits = [s for s, ok in zip(batch, pool.map(exists, batch)) if ok]
                 if hits:
                     return hits[0]
+                if tick:
+                    tick()
         return None
 
     def pdb(self, name: str, guid: str, age: int) -> Path:
