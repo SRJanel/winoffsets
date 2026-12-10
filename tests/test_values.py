@@ -397,10 +397,21 @@ class ResolveAllTests(Resolving):
         self.row("unlocated:demo.dll:5a820af0:1", timestamp=None)
         said = []
         tally = resolve.resolve_all(self.cfg, self.db, workers=2, log=said.append)
-        self.assertEqual(tally, {"ok": 1, "unavailable": 2})
+        self.assertEqual(tally, {"ok": 1, "unavailable": 1})
         self.assertEqual((said[0], said[-1]),
-                         ("Resolving 3 new binaries (reading offsets from Microsoft's PDB "
-                          "files)...", "  3 of 3 done (1 ok, 2 not available)"))
+                         ("Resolving 2 new binaries (reading offsets from Microsoft's PDB "
+                          "files)...", "  2 of 2 done (1 ok, 1 not available)"))
+        # The third is a file that could not be had: there is no binary to resolve, and none
+        # is announced or counted. Why it is missing is recorded all the same.
+        missing = self.db.binary("unlocated:demo.dll:5a820af0:1")
+        self.assertEqual((missing["state"], missing["detail"]),
+                         ("unavailable", "not on the symbol server"))
+        self.row("unreadable:demo.dll:10.0.19041.500", timestamp=None)
+        said.clear()
+        self.assertEqual(resolve.resolve_all(self.cfg, self.db, log=said.append), {})
+        self.assertEqual(said, [])  # with nothing else waiting, nothing is said at all
+        self.assertEqual(self.db.binary("unreadable:demo.dll:10.0.19041.500")["state"],
+                         "unavailable")
         # One that is read again, after a change of offsets.toml, is not a new one.
         self.db.conn.execute("UPDATE binaries SET digest = 'of before' WHERE sha256 = ?",
                              (self.sha,))
@@ -420,8 +431,9 @@ class ResolveAllTests(Resolving):
         said.clear()
         self.assertEqual(resolve.resolve_all(self.cfg, self.db, log=said.append), {})
         self.assertEqual(said, [])
+        # Tried again when asked: the one file the symbol server may have by now.
         self.assertEqual(resolve.resolve_all(self.cfg, self.db, retry=True, log=said.append),
-                         {"unavailable": 2})
+                         {"unavailable": 1})
 
     def test_only_the_files_asked_for(self):
         self.cache_image()

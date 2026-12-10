@@ -151,6 +151,17 @@ def resolve_all(
     rows = db.pending({m.name: m.digest for m in cfg.modules.values()}, retry)
     if only is not None:
         rows = [r for r in rows if r["sha256"] in only]
+    # A file that could not be had (its package holds it in a form that is not read, or
+    # the symbol server does not have it) is no binary to resolve. Why there is none is
+    # recorded; it was said when its update was read, and is not counted here.
+    had = [r for r in rows if r["timestamp"] is not None and r["image_size"] is not None]
+    for row in rows:
+        if row not in had:
+            module = cfg.modules[row["module"]]
+            result = resolve_binary(store, module, row)
+            db.save_result(result.sha256, result.state, result.detail, module.digest,
+                           result.pdb, result.offsets, result.hash_verified)
+    rows = had
     tally: dict[str, int] = {}
     if not rows:
         return tally
