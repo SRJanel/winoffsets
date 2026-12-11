@@ -90,6 +90,8 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     media.sync(cfg, db, log=log, labels=lacking)
     shas = browse.binaries_of(cfg, db, chosen)
     tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log, only=shas)
+    # The index lists the newest files without their version: it is read from the files.
+    resolve.fill_versions(cfg, db, log=log, only=shas)
     return chosen, tally
 
 

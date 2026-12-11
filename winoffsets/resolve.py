@@ -279,16 +279,18 @@ def check_scans(cfg: Config, db: DB, log=print) -> bool:
     return clean
 
 
-def fill_versions(cfg: Config, db: DB, log=print) -> None:
+def fill_versions(cfg: Config, db: DB, log=print, only: set[str] | None = None) -> None:
     """Read the version of indexed files that came without one.
 
     Only byte-verified files are used: a look-alike copy may be stamped with
-    another build's version.
+    another build's version. *only* limits the work to those binaries (SHA-256).
     """
     rows = db.conn.execute(
         "SELECT * FROM binaries WHERE version IS NULL AND state IN ('ok', 'no_pdb') "
         "AND verified = 1"
     ).fetchall()
+    if only is not None:
+        rows = [r for r in rows if r["sha256"] in only]
     if not rows:
         return
     store = Store(cfg.cache_dir, cfg.cache_limit_gb)

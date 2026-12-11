@@ -556,6 +556,17 @@ class VersionTests(Resolving):
         resolve.fill_versions(self.cfg, self.db, log=said.append)
         self.assertEqual(said, [])  # nothing without a version: nothing said
 
+    def test_the_version_is_read_for_the_files_asked_for_and_without_a_pdb_too(self):
+        self.cache_image()
+        self.row(version=None)
+        self.db.save_result(self.sha, "no_pdb", "PDB not on the symbol server", "d", None, [],
+                            verified=True)
+        said = []
+        resolve.fill_versions(self.cfg, self.db, log=said.append, only={"f" * 64})
+        self.assertEqual((self.db.binary(self.sha)["version"], said), (None, []))
+        resolve.fill_versions(self.cfg, self.db, log=said.append, only={self.sha})
+        self.assertEqual(self.db.binary(self.sha)["version"], "10.0.19041.500")
+
 
 class StoreTests(unittest.TestCase):
     """The cache, with a stand-in for the symbol server."""

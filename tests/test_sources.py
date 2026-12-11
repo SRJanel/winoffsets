@@ -1157,6 +1157,8 @@ class SyncTests(Server):
             ("catalog.sync", {"only": {20348: {"KB5005575"}}, "listed": None}),
             ("media.sync", {"labels": {"server-2022"}}),  # other.sys has no file in that update
             ("resolve.resolve_all", {"retry": False, "workers": 6, "only": {"a" * 64}}),
+            # The index lists the newest files without a version: read here too, for these.
+            ("resolve.fill_versions", {"only": {"a" * 64}}),
         ])
         self.calls.clear()
         sync.some(self.cfg, self.db, lambda ups: [], log=lambda _: None)
