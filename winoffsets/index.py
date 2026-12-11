@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import zlib
 from typing import NamedTuple
 
 import requests
@@ -20,12 +21,22 @@ class NotIndexed(RuntimeError):
     pass
 
 
+class Unreadable(RuntimeError):
+    """Winbindex answered, with something that is not the list of a module's files."""
+
+
 def fetch_index(module: str, session: requests.Session) -> dict:
     resp = session.get(INDEX_URL.format(name=module), timeout=120)
     if resp.status_code == 404:
         raise NotIndexed(f"{module} is not in the Winbindex index")
     resp.raise_for_status()
-    return json.loads(gzip.decompress(resp.content))
+    try:
+        index = json.loads(gzip.decompress(resp.content))
+    except (OSError, EOFError, ValueError, zlib.error) as exc:  # cut short, or another page
+        raise Unreadable(f"what Winbindex sent could not be read ({exc})") from exc
+    if not isinstance(index, dict):
+        raise Unreadable("what Winbindex sent is not a list of files")
+    return index
 
 
 def _build_and_ubr(text: str | None) -> tuple[int | None, int | None]:
@@ -51,6 +62,10 @@ def _is_x64(entry: dict) -> bool:
         for assembly in (kb_info.get("assemblies") or {}).values()
     }
     return built_for == {"amd64"}
+
+
+def _number(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class _Listed(NamedTuple):
@@ -101,11 +116,11 @@ def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int, int
         # A file Winbindex could not get comes without version, timestamp or size. It
         # is recorded all the same: its update replaces the file of the update before.
         db.upsert_binary(
-            sha256, module, version,
-            info.get("timestamp"), info.get("virtualSize"), info.get("size"),
+            sha256, module, version, _number(info.get("timestamp")),
+            _number(info.get("virtualSize")), _number(info.get("size")),
         )
         binaries += 1
-        for label, kbs in entry.get("windowsVersions", {}).items():
+        for label, kbs in (entry.get("windowsVersions") or {}).items():
             edition = cfg.edition(label)
             for kb, kb_info in kbs.items():
                 if kb == "BASE":
@@ -150,11 +165,18 @@ def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> No
     for module in names:
         try:
             index = fetch_index(module, session)
-        except (NotIndexed, requests.RequestException) as exc:
+        except (NotIndexed, Unreadable, requests.RequestException) as exc:
             log(f"  {module}: {exc}")
             continue
         had = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module)
-        binaries, links, undecided = ingest(cfg, db, module, index)
+        try:
+            binaries, links, undecided = ingest(cfg, db, module, index)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            # The index changed its form: one module's list must not end the whole update.
+            db.conn.rollback()
+            log(f"  {module}: the list of Winbindex is not in the form this tool reads "
+                f"({type(exc).__name__}: {exc}); what was known of this file is kept")
+            continue
         new = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module) - had
         new_binaries += new
         read += 1

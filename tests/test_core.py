@@ -209,6 +209,16 @@ class IndexTests(Fixture):
         self.assertEqual((view.sha256, view.carried_from), ("9" * 64, None))
         self.assertEqual(self.link("BASE"), "a" * 64)
 
+    def test_a_version_or_a_number_that_is_not_one_does_not_stop_the_reading(self):
+        index.ingest(self.cfg, self.db, "demo.dll", {"6" * 64: {
+            "fileInfo": {"machineType": 0x8664, "version": "10.0.x.y (WinBuild)",
+                         "timestamp": "soon", "virtualSize": None},
+            "windowsVersions": {"2004": {"KB6": kb("19041.850", "2021-02-09")}}}})
+        row = self.db.binary("6" * 64)
+        self.assertEqual((row["version"], row["timestamp"], row["image_size"]),
+                         ("10.0.x.y", None, None))
+        self.assertEqual(self.link("KB6"), "6" * 64)
+
     def test_editions_sharing_a_line_are_merged(self):
         lines = {u["line"] for u in self.db.updates()}
         self.assertEqual(lines, {19041})

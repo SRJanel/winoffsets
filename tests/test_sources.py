@@ -1049,6 +1049,27 @@ class IndexTests(Server):
             (12345, 6, "KB2", "unknown-version", "2022-01-01"),  # a version offsets.toml lacks
         })  # KB1 has no build number: it is left out
 
+    def test_what_cannot_be_read_of_one_module_is_said_and_the_others_go_on(self):
+        address = index.INDEX_URL.format(name="demo.dll")
+        self.web.pages[address] = b"<html>Service unavailable</html>"
+        self.serve_index("other.sys", {"b" * 64: self.ENTRY})
+        said: list[str] = []
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertTrue(said[0].startswith(
+            "  demo.dll: what Winbindex sent could not be read (Not a gzipped file"), said[0])
+        self.assertEqual(said[1], "  other.sys       1 binary in      2 updates  (1 binary is new)")
+        # A list in another form than the one known: it is said, and nothing of it is kept.
+        self.serve_index("demo.dll", {"a" * 64: {"fileInfo": {"machineType": 0x8664},
+                                                 "windowsVersions": {"server-2022": ["KB1"]}}})
+        self.serve_index("other.sys", ["not", "a", "list", "of", "files"])
+        said.clear()
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertTrue(said[0].startswith("  demo.dll: the list of Winbindex is not in the form "
+                                           "this tool reads (AttributeError"), said[0])
+        self.assertEqual(said[1], "  other.sys: what Winbindex sent is not a list of files")
+        self.assertIsNone(self.db.binary("a" * 64))
+        self.assertIsNotNone(self.db.binary("b" * 64))  # what was known stays
+
     def test_two_files_of_one_name_that_nothing_tells_apart_are_said(self):
         def one(version, stamp, component):
             return {"fileInfo": {"machineType": 0x8664, "version": version, "timestamp": stamp,
