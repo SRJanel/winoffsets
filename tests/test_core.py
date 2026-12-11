@@ -664,6 +664,21 @@ class CommandLineTests(Fixture):
             "binaries: 1 no pdb, 2 ok",
             "demo.dll: 2 binaries resolved, 2/3 offsets found in all of them"])
 
+    def test_a_database_in_a_folder_that_cannot_be_written_is_read_and_not_updated(self):
+        folder = Path(self.tmp.name)
+        os.chmod(folder, 0o555)
+        try:
+            if os.access(folder, os.W_OK):
+                self.skipTest("this user writes everywhere")
+            code, out, err = self.run_cli("19045.900")
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("Plain", out)
+            code, _, err = self.run_cli("update")
+            self.assertEqual(code, 1)
+            self.assertIn("cannot be written here", err)
+        finally:
+            os.chmod(folder, 0o755)
+
     def test_ambiguous_query_lists_the_candidates(self):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)
@@ -1314,6 +1329,21 @@ class NoteTests(unittest.TestCase):
 
 
 class DatabaseTests(Fixture):
+    def test_a_database_that_cannot_be_written_is_still_read(self):
+        self.db.close()
+        folder = Path(self.tmp.name)
+        os.chmod(folder, 0o555)
+        try:
+            if os.access(folder, os.W_OK):
+                self.skipTest("this user writes everywhere")
+            db = DB(self.cfg.db_path)
+            self.assertTrue(db.readonly)
+            self.assertEqual(len(browse.list_updates(self.cfg, db)), 4)
+            db.close()
+        finally:
+            os.chmod(folder, 0o755)
+        self.assertFalse(DB(self.cfg.db_path).readonly)
+
     def test_a_file_an_earlier_version_stored_as_resolved_without_its_pdb_is_no_longer(self):
         self.db.save_result("b" * 64, "ok", "no PDB (not on the symbol server)", "x", None,
                             [("Plain", "symbol", 1, None, "scan")])

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -132,6 +133,10 @@ class _Steps:
 
 
 def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
+    if db.readonly:
+        print(f"The database {cfg.db_path} cannot be written here: it is only read. "
+              "To update it, copy the winoffsets folder to a place of yours.", file=sys.stderr)
+        return 1
     say = _Steps()
     if args.terms or args.latest:
         query = " ".join(args.terms)
@@ -207,7 +212,7 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     if update is None:
         return 1
     views = browse.details(cfg, db, update)
-    if not args.offline and sync.incomplete(cfg, db, update):
+    if not args.offline and not db.readonly and sync.incomplete(cfg, db, update):
         # Fetch what is missing for this one update, then show it.
         print("Resolving what is missing for this update...", file=sys.stderr)
         log = lambda line: print(line, file=sys.stderr)  # noqa: E731
@@ -488,7 +493,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load(path)
     except ConfigError as exc:
         parser.exit(2, f"winoffsets: {exc}\n")
-    db = DB(cfg.db_path)
+    try:
+        db = DB(cfg.db_path)
+    except sqlite3.Error as exc:
+        parser.exit(2, f"winoffsets: the database {cfg.db_path} cannot be opened ({exc})\n")
     try:
         return (args.func if args.command else cmd_tui)(cfg, db, args)
     finally:

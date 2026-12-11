@@ -70,8 +70,24 @@ def version_key(version: str | None) -> tuple[int, ...]:
 
 class DB:
     def __init__(self, path: Path) -> None:
+        self.readonly = False
         self.conn = sqlite3.connect(str(path))
+        try:
+            self._prepare()
+        except sqlite3.OperationalError as exc:
+            # A database that cannot be written (a folder of another user, a read-only
+            # medium) can still be read: as it is, without the files SQLite keeps beside it.
+            self.conn.close()
+            refused = getattr(exc, "sqlite_errorname", "").startswith(
+                ("SQLITE_READONLY", "SQLITE_CANTOPEN"))
+            if not refused or not path.is_file():
+                raise
+            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            self.conn.execute("SELECT COUNT(*) FROM updates")  # raises if it is not ours
+            self.readonly = True
         self.conn.row_factory = sqlite3.Row
+
+    def _prepare(self) -> None:
         self.conn.execute("PRAGMA journal_mode=WAL")  # browse while an update runs
         self.conn.executescript(SCHEMA)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(update_files)")}
