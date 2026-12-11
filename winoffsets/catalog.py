@@ -108,7 +108,34 @@ def package_url(kb: str, title_words: list[str], session: requests.Session) -> s
     links = [u for u in links if kb.lower() in u.lower()] or links
     if not links:
         raise LookupError(f"{kb}: the Update Catalog returned no download link")
-    return links[0]
+    return sorted(links, key=lambda u: not u.startswith("https://"))[0]  # https when there is one
+
+
+def named_sha1(url: str) -> str | None:
+    """The SHA-1 of a package, which the Update Catalog writes at the end of its file name."""
+    found = re.search(r"_([0-9a-f]{40})\.(?:msu|cab)$", url.lower())
+    return found.group(1) if found else None
+
+
+def check(package: Path, url: str) -> None:
+    """Refuse a downloaded package that is not the file the Update Catalog names.
+
+    The address comes from the Catalog over https and carries the SHA-1 of the
+    file: one that was cut short or changed on the way has another. An address
+    without it is trusted only over https.
+    """
+    expected = named_sha1(url)
+    if expected is None:
+        if not url.startswith("https://"):
+            raise OSError("the package is offered without https and without a checksum: not used")
+        return
+    digest = hashlib.sha1()
+    with package.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise OSError("the downloaded package is not the file the Update Catalog names "
+                      f"(SHA-1 {digest.hexdigest()}, expected {expected})")
 
 
 def download(url: str, dest: Path, session: requests.Session, attempts: int = 5,
@@ -431,6 +458,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
             log(f"  {name}: looking for its package in the Microsoft Update Catalog...")
             url = package_url(release.kb, [edition.catalog_title], session)
             download(url, package, session, progress=_downloading(log, name))
+            check(package, url)
             log(f"  {name}: unpacking the package...")
             files = msu.module_files(package, work, todo)
         except Exception as exc:  # one bad package must not stop the others

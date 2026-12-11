@@ -467,6 +467,17 @@ class CatalogSyncTests(Catalog):
         self.assertEqual(self.sync(), ["  Windows Server 2022: 429 Server Error"])
         self.assertEqual(self.db.updates(), [])
 
+    def test_a_package_that_is_not_the_file_the_catalog_names_is_not_read(self):
+        address = f"https://download.test/windows10.0-kb5005575-x64_{'0' * 40}.msu"
+        with unittest.mock.patch.object(catalog, "package_url", lambda kb, words, session: address):
+            said = self.sync(only={20348: {"KB5005575"}})
+        self.assertTrue(said[-1].startswith(
+            "  KB5005575 (20348.230): OSError: the downloaded package is not the file the "
+            "Update Catalog names (SHA-1 "), said[-1])
+        self.assertEqual(self.read, [])
+        # Nothing was learnt of it: its package is read again at the next run.
+        self.assertEqual(self.read_modules(self.update("KB5005575")["id"]), set())
+
     def test_asked_again_a_package_is_read_once_more_when_the_program_it_needed_is_there(self):
         one = {"only": {20348: {"KB5005575"}}}
         self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", msu.UNREADABLE)}}
@@ -791,10 +802,31 @@ class PackageUrlTests(unittest.TestCase):
         self.assertEqual(self.url([self.SERVER], dialog=only),
                          "https://catalog.sf.dl.test/c/windows10.0-kb5005039-x64_1.cab")
 
+    def test_a_link_over_https_is_the_one_taken(self):
+        both = ("url = 'http://download.test/c/windows10.0-kb5006699-x64_1.msu';\n"
+                "url = 'https://catalog.sf.dl.test/c/windows10.0-kb5006699-x64_1.msu';")
+        self.assertEqual(self.url([self.SERVER], dialog=both),
+                         "https://catalog.sf.dl.test/c/windows10.0-kb5006699-x64_1.msu")
+
     def test_a_refusal_of_the_catalog_is_an_error_not_a_missing_package(self):
         refused = builders.Web(otherwise=builders.Reply("Too many requests", status=429))
         with self.assertRaises(requests.HTTPError):
             catalog.package_url(self.KB, ["server operating system"], refused)
+
+    def test_a_package_is_the_file_the_catalog_names_or_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "KB1.msu"
+            package.write_bytes(b"the package")
+            sha1 = hashlib.sha1(b"the package").hexdigest()
+            address = "http://download.test/c/windows10.0-kb1-x64_{}.msu"
+            self.assertEqual(catalog.named_sha1(address.format(sha1.upper())), sha1)
+            catalog.check(package, address.format(sha1))  # that file: however it came
+            with self.assertRaisesRegex(OSError, "not the file the Update Catalog names"):
+                catalog.check(package, address.format("0" * 40))  # cut short, or another one
+            # Without a checksum in its name, https is all that vouches for it.
+            catalog.check(package, "https://download.test/c/KB1.msu")
+            with self.assertRaisesRegex(OSError, "without https and without a checksum"):
+                catalog.check(package, "http://download.test/c/KB1.msu")
 
 
 class DownloadTests(unittest.TestCase):
