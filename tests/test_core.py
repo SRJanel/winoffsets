@@ -18,7 +18,7 @@ from pathlib import Path
 from rich.text import Text
 
 import builders
-from winoffsets import browse, cli, edr, index, media, msu, sync, tui
+from winoffsets import browse, catalog, cli, edr, index, media, msu, sync, tui
 from winoffsets.config import ConfigError, Edition, Scan, load, parse_pattern, parse_symbol
 from winoffsets.db import DB, version_key
 from winoffsets.pdb import plain_name
@@ -667,11 +667,43 @@ class CommandLineTests(Fixture):
                          ("no_pdb", "scan"))
         self.assertIn("the PDB of these builds is not on the symbol server",
                       self.run_cli("history", "_S.Member", "kb3")[1])
-        # It is not one of the resolved files.
+        # It is not one of the resolved files, and the way to ask for it again is said.
         status = self.run_cli("status")[1].splitlines()
-        self.assertEqual(status[1:3], [
+        self.assertEqual(status[1:5], [
             "binaries: 1 no pdb, 2 ok",
+            "  1 not ok (-v lists the reasons by file name):",
+            "    1 not on Microsoft's symbol server, the file or its PDB "
+            "('winoffsets update --retry' asks again)",
             "demo.dll: 2 binaries resolved, 2/3 offsets found in all of them"])
+
+    def test_status_counts_the_files_without_values_by_what_asks_for_them_again(self):
+        db = cli.DB(self.cfg.db_path)
+        digest = self.cfg.modules["demo.dll"].digest
+        db.save_result("c" * 64, "unavailable", "not on the symbol server", digest, None, [])
+        for key in ("1" * 64, "2" * 64):  # the index names them, and no more
+            db.upsert_binary(key, "demo.dll", None, None, None, None)
+            db.save_result(key, "unavailable", "index has no timestamp/image size", digest,
+                           None, [])
+        for key, why in (("unlocated:demo.dll:0000002a:100", "not on the symbol server"),
+                         ("unreadable:demo.dll:10.0.1.1", catalog.UNREADABLE),
+                         ("unreadable:demo.dll:10.0.1.2", catalog.NEEDS_MS_DELTA),
+                         ("3" * 64, None)):
+            db.upsert_binary(key, "demo.dll", None, 42 if key[0] in "u3" else None, None, 100)
+            db.save_result(key, "unavailable" if why else "error", why or "timed out", digest,
+                           None, [])
+        db.close()
+        status = self.run_cli("status")[1].splitlines()
+        self.assertEqual(status[1:8], [
+            "binaries: 1 error, 2 ok, 6 unavailable",
+            "  7 not ok (-v lists the reasons by file name):",  # 1 + 2 + 2 + 1 + 1
+            "    1 failed (the next update tries again)",
+            "    2 not on Microsoft's symbol server, the file or its PDB "
+            "('winoffsets update --retry' asks again)",
+            "    2 listed by Winbindex without the timestamp and the size a file is asked for "
+            "with (every update reads that list again)",
+            "    1 in an update package in a form read with the ms-delta program, which was not "
+            "installed (with it, 'winoffsets update --retry' reads the package again)",
+            "    1 in an update package in a form this tool could not read"])
 
     def test_a_database_in_a_folder_that_cannot_be_written_is_read_and_not_updated(self):
         folder = Path(self.tmp.name)

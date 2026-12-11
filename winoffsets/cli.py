@@ -177,11 +177,42 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     return cmd_status(cfg, db, args)
 
 
+def _not_ok(db: DB, modules: list[str]) -> list[tuple[int, str]]:
+    """The files without values, counted by what can still be done for them."""
+    kinds = {
+        "failed": "failed (the next update tries again)",
+        "asked": "not on Microsoft's symbol server, the file or its PDB "
+                 "('winoffsets update --retry' asks again)",
+        "listed": "listed by Winbindex without the timestamp and the size a file is asked for "
+                  "with (every update reads that list again)",
+        "program": "in an update package in a form read with the ms-delta program, which was "
+                   "not installed (with it, 'winoffsets update --retry' reads the package again)",
+        "unread": "in an update package in a form this tool could not read",
+    }
+    counts = dict(db.conn.execute(
+        "SELECT CASE WHEN state = 'error' THEN 'failed' "
+        "WHEN sha256 LIKE 'unreadable:%' AND detail LIKE '%ms-delta%' THEN 'program' "
+        "WHEN sha256 LIKE 'unreadable:%' THEN 'unread' "
+        "WHEN sha256 LIKE 'unlocated:%' THEN 'asked' "
+        "WHEN timestamp IS NULL OR image_size IS NULL THEN 'listed' ELSE 'asked' END, COUNT(*) "
+        f"FROM binaries WHERE state NOT IN ('ok', 'new') AND module IN "
+        f"({','.join('?' * len(modules))}) GROUP BY 1", modules))
+    return [(counts[kind], text) for kind, text in kinds.items() if kind in counts]
+
+
 def cmd_status(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     print(browse.stats(cfg, db))
     states = db.counts(list(cfg.modules))
     print("binaries: " + ", ".join(
         f"{v} {k[9:].replace('_', ' ')}" for k, v in states.items() if k.startswith("binaries_")))
+    left = _not_ok(db, list(cfg.modules))
+    if left:
+        # What is behind the states, and what asks for these files again: not the same
+        # command for all of them.
+        print(f"  {sum(n for n, _ in left)} not ok (-v lists the reasons by file name):")
+        width = len(str(max(n for n, _ in left)))
+        for n, what in left:
+            print(f"    {n:>{width}} {what}")
     for module in cfg.modules.values():
         wanted = module.names
         total = db.conn.execute(

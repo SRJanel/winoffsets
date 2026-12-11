@@ -429,6 +429,11 @@ is the slow part.
 `winoffsets update --latest` only does the newest update of each Windows
 version.
 
+What could not be had is not asked for again at every update: a file or a PDB
+that is not on the symbol server, a file of a Server package that needed
+`ms-delta` on a machine without it. `winoffsets status` counts them, and
+`winoffsets update --retry` asks for them again.
+
 An update can be stopped with Ctrl+C. What was read until then is kept, and
 the same command goes on from there.
 
