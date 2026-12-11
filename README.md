@@ -437,6 +437,18 @@ that is not on the symbol server, a file of a Server package that needed
 An update can be stopped with Ctrl+C. What was read until then is kept, and
 the same command goes on from there.
 
+`winoffsets update` writes to `winoffsets.db`, which is a file of the
+repository, and `git pull` then refuses to replace it. To take the database
+of the repository again, close the tool and run:
+
+```
+git restore winoffsets.db && rm -f winoffsets.db-wal winoffsets.db-shm
+git pull
+```
+
+The values of modules you added yourself were in your copy only. They are
+read again when you ask for a build, or all at once by `winoffsets update`.
+
 ## How it works
 
 1. Which file is in which update. For Windows 10 and 11 this comes from the
