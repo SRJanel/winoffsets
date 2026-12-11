@@ -64,7 +64,8 @@ def module_files(iso: Path, work: Path, modules: set[str]) -> dict[str, bytes]:
             if module not in chosen or index < chosen[module][0]:
                 chosen[module] = (index, name)
     out = work / "files"
-    _extract(wim, out, [path for _, path in chosen.values()])
+    if chosen:  # asked for no name at all, 7z would unpack the whole image
+        _extract(wim, out, [path for _, path in chosen.values()])
     wim.unlink()
     return {m: (out / p.replace("\\", "/")).read_bytes() for m, (_, p) in chosen.items()}
 

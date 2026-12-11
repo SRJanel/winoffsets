@@ -1026,6 +1026,18 @@ class MediaTests(Media):
         self.assertIn("  other.sys 10.0.20348.300: newer than the first update, skipped", said)
         self.assertEqual(self.files_of(self.base()["id"]), {})
 
+    def test_an_image_without_any_tracked_file_is_not_unpacked_whole(self):
+        self.media({"Windows/System32/untracked.dll": b"MZ", "Windows/notepad.exe": b"MZ notepad"})
+        taken: list[list[str]] = []
+        real = media._extract
+        with unittest.mock.patch.object(media, "_extract", lambda archive, dest, names: (
+                taken.append(list(names)), real(archive, dest, names))[1]):
+            self.sync()
+        # The image out of the media. Asked for no name, 7z would unpack the whole image.
+        self.assertEqual(taken, [["sources/install.wim"]])
+        self.assertEqual(self.files_of(self.base()["id"]), {})
+        self.assertEqual(self.read_modules(self.base()["id"]), {"demo.dll", "other.sys"})
+
     def test_a_file_without_a_version_is_skipped(self):
         self.media({"Windows/System32/demo.dll": self.image(None)})
         self.assertIn("  demo.dll: not an x64 file with a version, skipped", self.sync())
