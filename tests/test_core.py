@@ -219,6 +219,23 @@ class IndexTests(Fixture):
                          ("10.0.x.y", None, None))
         self.assertEqual(self.link("KB6"), "6" * 64)
 
+    def test_a_file_whose_timestamp_and_size_come_later_is_resolved_like_a_new_one(self):
+        self.db.upsert_binary("9" * 64, "demo.dll", None, None, None, None)
+        self.db.save_result("9" * 64, "unavailable", "index has no timestamp/image size", "x",
+                            None, [])
+        self.db.upsert_binary("9" * 64, "demo.dll", None, 5, None, None)  # one of the two
+        self.assertEqual(self.db.binary("9" * 64)["state"], "unavailable")
+        self.db.upsert_binary("9" * 64, "demo.dll", "10.0.19041.800", None, 0x1000, 10)
+        row = self.db.binary("9" * 64)
+        self.assertEqual((row["state"], row["detail"], row["timestamp"], row["image_size"]),
+                         ("new", None, 5, 0x1000))
+        # It waits to be resolved, though offsets.toml is what it was when it was recorded.
+        self.assertIn("9" * 64, [r["sha256"] for r in self.db.pending({"demo.dll": "x"})])
+        # A file the symbol server did not have stays so: nothing new is known of it.
+        self.db.save_result("b" * 64, "unavailable", "not on the symbol server", "x", None, [])
+        self.db.upsert_binary("b" * 64, "demo.dll", "10.0.19041.500", 2, 0x1000, 10)
+        self.assertEqual(self.db.binary("b" * 64)["state"], "unavailable")
+
     def test_editions_sharing_a_line_are_merged(self):
         lines = {u["line"] for u in self.db.updates()}
         self.assertEqual(lines, {19041})

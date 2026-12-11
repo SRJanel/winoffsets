@@ -111,13 +111,22 @@ class DB:
         image_size: int | None,
         file_size: int | None,
     ) -> None:
+        # A file listed without its timestamp or its size cannot be asked from the symbol
+        # server, and is recorded as not available. When they are known at last, it is a
+        # file to resolve like a new one. (Every value on the right is the one of before.)
+        found_now = ("state = 'unavailable' AND (timestamp IS NULL OR image_size IS NULL) "
+                     "AND COALESCE(excluded.timestamp, timestamp) IS NOT NULL "
+                     "AND COALESCE(excluded.image_size, image_size) IS NOT NULL")
         self.conn.execute(
             "INSERT INTO binaries (sha256, module, version, timestamp, image_size, file_size) "
             "VALUES (?,?,?,?,?,?) ON CONFLICT (sha256) DO UPDATE SET "
             "version = COALESCE(excluded.version, version), "
             "timestamp = COALESCE(excluded.timestamp, timestamp), "
             "image_size = COALESCE(excluded.image_size, image_size), "
-            "file_size = COALESCE(excluded.file_size, file_size)",
+            "file_size = COALESCE(excluded.file_size, file_size), "
+            f"state = CASE WHEN {found_now} THEN 'new' ELSE state END, "
+            f"detail = CASE WHEN {found_now} THEN NULL ELSE detail END, "
+            f"digest = CASE WHEN {found_now} THEN NULL ELSE digest END",
             (sha256, module, version, timestamp, image_size, file_size),
         )
 
@@ -144,7 +153,7 @@ class DB:
         else:
             where = (
                 "state != 'unavailable' "
-                "AND (digest IS NULL OR digest != ? OR state = 'error')"
+                "AND (digest IS NULL OR digest != ? OR state IN ('new', 'error'))"
             )
         rows = []
         for module, digest in digests.items():
