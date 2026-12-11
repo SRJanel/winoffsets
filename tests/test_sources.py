@@ -643,6 +643,17 @@ class SharedLineTests(Catalog):
         (only,) = browse.list_updates(self.cfg, self.db)
         self.assertEqual((only.kb, only.label), ("KB5044284", "11-24H2"))
 
+    def test_a_version_named_among_other_words_is_not_cut_into_its_words(self):
+        for line, ubr, kb, label in ((20348, 3807, "KB5060526", "server-2022"),
+                                     (26100, 4349, "KB5060842", "server-2025")):
+            self.db.upsert_update(line, ubr, kb, label, "2025-06-10")
+        self.db.conn.commit()
+        updates = browse.list_updates(self.cfg, self.db)
+        # "2025" alone is in the date of every update of that year: one of Server 2022 too.
+        self.assertEqual(browse.terms(updates, "server 2025 2025-06"), ["server 2025", "2025-06"])
+        self.assertEqual([u.kb for u in browse.search(updates, "server 2025 2025-06")],
+                         ["KB5060842"])
+
 
 class OwnHistoryPageTests(Catalog):
     """A Server version listed on a support page of its own instead of the common one."""

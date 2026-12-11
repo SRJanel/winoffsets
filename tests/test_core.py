@@ -282,6 +282,11 @@ class BrowseTests(Fixture):
         self.assertEqual(browse.terms(updates, "Windows 10 2004"), ["windows 10 2004"])
         self.assertEqual(browse.terms(updates, '"2004 x" KB1'), ["2004 x", "kb1"])
         self.assertEqual(browse.terms(updates, '"kb1 2020'), ["kb1", "2020"])  # a quote left open
+        # A name stays whole among other words: "2004" alone is also in a date or a KB.
+        self.assertEqual(browse.terms(updates, "windows 10 2004 2020-09"),
+                         ["windows 10 2004", "2020-09"])
+        self.assertEqual(browse.terms(updates, "kb1 Windows 10 22H2 rtm"),
+                         ["kb1", "windows 10 22h2", "rtm"])
         self.assertEqual([u.kb for u in self.find("windows 10 22h2 2021-03")], ["KB3"])
         self.assertEqual([u.kb for u in self.find("rtm")], ["BASE"])
 

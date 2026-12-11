@@ -175,11 +175,15 @@ def terms(updates: list[Update], text: str) -> list[str]:
         found = shlex.split(text.lower())
     except ValueError:  # unbalanced quote while typing
         found = text.lower().replace('"', " ").split()
-    # An edition typed in full ("server 2022") is one term, not two.
-    joined = " ".join(found)
-    if len(found) > 1 and any(joined in u.haystack for u in updates):
-        found = [joined]
-    return found
+    # A version typed in full ("server 2025") is one term, not two: "2025" alone is also
+    # in every date of that year. The longest run of words found whole is kept together.
+    joined, at = [], 0
+    while at < len(found):
+        end = next((end for end in range(len(found), at + 1, -1)
+                    if any(" ".join(found[at:end]) in u.haystack for u in updates)), at + 1)
+        joined.append(" ".join(found[at:end]))
+        at = end
+    return joined
 
 
 def search(updates: list[Update], text: str) -> list[Update]:
