@@ -1270,6 +1270,26 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(tui.Tui.note(None, gone), ("not on the symbol server", "gap"))
 
 
+class DatabaseTests(Fixture):
+    def test_a_file_an_earlier_version_stored_as_resolved_without_its_pdb_is_no_longer(self):
+        self.db.save_result("b" * 64, "ok", "no PDB (not on the symbol server)", "x", None,
+                            [("Plain", "symbol", 1, None, "scan")])
+        self.db.save_result("c" * 64, "ok", "Query matches 2 decorated symbols", "x", None, [])
+        # And one that stayed "not available" after the index learnt where to ask for it.
+        self.db.save_result("a" * 64, "unavailable", "index has no timestamp/image size", "x",
+                            None, [])
+        self.db.conn.execute("PRAGMA user_version = 0")
+        self.db.close()
+        self.db = DB(self.cfg.db_path)
+        self.assertEqual([(self.db.binary(n * 64)["state"], self.db.binary(n * 64)["detail"])
+                          for n in "bca"],
+                         [("no_pdb", "PDB not on the symbol server"),
+                          ("ok", "Query matches 2 decorated symbols"), ("new", None)])
+        self.assertEqual([r["sha256"] for r in self.db.pending({"demo.dll": "x"})], ["a" * 64])
+        self.assertEqual(len(self.db.offsets("b" * 64)), 1)  # what the pattern found is kept
+        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 1)
+
+
 class ClipboardTests(unittest.TestCase):
     def test_copied_means_a_program_took_the_text(self):
         with tempfile.TemporaryDirectory() as tmp:

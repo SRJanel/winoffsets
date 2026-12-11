@@ -82,6 +82,20 @@ class DB:
         if "shipped_version" not in columns:
             # Version the update package names for the file, when read from a package.
             self.conn.execute("ALTER TABLE update_files ADD COLUMN shipped_version TEXT")
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # Until then a file whose PDB was missing was stored as resolved when a byte
+            # pattern was tried on it: it looked complete, and was never asked for again.
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE binaries SET state = 'no_pdb', detail = 'PDB not on the symbol server' "
+                    "WHERE state = 'ok' AND detail LIKE 'no PDB (%'")
+                # And a file the index listed without its timestamp and size stayed "not
+                # available" after the index got them: it is one to resolve.
+                self.conn.execute(
+                    "UPDATE binaries SET state = 'new', detail = NULL, digest = NULL "
+                    "WHERE state = 'unavailable' AND detail = 'index has no timestamp/image size' "
+                    "AND timestamp IS NOT NULL AND image_size IS NOT NULL")
+                self.conn.execute("PRAGMA user_version = 1")
 
     def close(self) -> None:
         self.conn.close()
