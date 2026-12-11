@@ -597,6 +597,15 @@ class CommandLineTests(Fixture):
         self.assertEqual(stop.exception.code, 2)
         self.assertIn("not found", err.getvalue())
 
+    def test_json_names_the_release_of_a_version_as_the_text_does(self):
+        db = cli.DB(self.cfg.db_path)
+        db.link(db.upsert_update(19041, None, "BASE", "22H2", "2021-01-15"), "demo.dll", "b" * 64)
+        db.conn.commit()
+        db.close()
+        self.assertTrue(self.run_cli("19045", "rtm", "--offline")[1].startswith("19045 (RTM)"))
+        data = json.loads(self.run_cli("19045", "rtm", "--offline", "--json")[1])
+        self.assertEqual((data["build"], data["builds"]), ("19045 (RTM)", ["19045 (RTM)"]))
+
     def test_a_file_without_its_pdb_says_so_and_shows_what_a_pattern_found(self):
         db = cli.DB(self.cfg.db_path)
         db.save_result("c" * 64, "no_pdb", "PDB not on the symbol server",

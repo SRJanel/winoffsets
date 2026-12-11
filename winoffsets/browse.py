@@ -519,7 +519,7 @@ def update_as_dict(cfg: Config, db: DB, update: Update) -> dict:
             },
         }
     return {
-        "build": update.build,
+        "build": label(cfg, update),
         "builds": builds(cfg, update),
         "kb": update.kb,
         "released": update.released,
