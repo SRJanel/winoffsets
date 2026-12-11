@@ -114,6 +114,14 @@ class DB:
                 self.conn.execute("PRAGMA user_version = 1")
 
     def close(self) -> None:
+        if not self.readonly:
+            try:
+                # What was written goes into the file itself. Left to SQLite it stays in the
+                # file beside it (-wal) for as long as another program has the database
+                # open: a copy or a commit of the database would then be one of before.
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
         self.conn.close()
 
     # ── index sync ────────────────────────────────────────────────────

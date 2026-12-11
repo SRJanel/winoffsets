@@ -6,6 +6,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import sqlite3
 import struct
 from dataclasses import replace
 import tempfile
@@ -1329,6 +1331,20 @@ class NoteTests(unittest.TestCase):
 
 
 class DatabaseTests(Fixture):
+    def test_what_was_written_is_in_the_file_itself_once_closed_whoever_has_it_open(self):
+        # self.db stays open, as the TUI of another terminal would.
+        writer = DB(self.cfg.db_path)
+        writer.upsert_update(19041, 950, "KB4", "2004", "2021-04-13")
+        writer.conn.commit()
+        writer.close()
+        # The file alone, as a copy of it or a commit has it: without the -wal beside it.
+        alone = Path(self.tmp.name) / "copy.db"
+        shutil.copyfile(self.cfg.db_path, alone)
+        copy = sqlite3.connect(alone)
+        self.addCleanup(copy.close)
+        self.assertEqual(
+            copy.execute("SELECT COUNT(*) FROM updates WHERE kb = 'KB4'").fetchone()[0], 1)
+
     def test_a_database_that_cannot_be_written_is_still_read(self):
         self.db.close()
         folder = Path(self.tmp.name)
