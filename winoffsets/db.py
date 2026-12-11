@@ -145,8 +145,9 @@ class DB:
     def pending(self, digests: dict[str, str], retry: bool = False) -> list[sqlite3.Row]:
         """Binaries not yet resolved with the current offsets.toml.
 
-        Transient errors are always retried; with *retry*, binaries the symbol
-        server did not have are attempted again too.
+        Transient errors are always retried; with *retry*, so is every binary
+        that is not resolved: one the symbol server did not have, one whose
+        PDB it did not have.
         """
         if retry:
             where = "(digest IS NULL OR digest != ? OR state != 'ok')"
@@ -189,7 +190,7 @@ class DB:
                     "UPDATE binaries SET pdb_name = ?, pdb_guid = ?, pdb_age = ? WHERE sha256 = ?",
                     (*pdb, sha256),
                 )
-            if state == "ok":
+            if state in ("ok", "no_pdb"):  # without its PDB: what the byte patterns located
                 self.conn.execute("DELETE FROM offsets WHERE sha256 = ?", (sha256,))
                 self.conn.executemany(
                     "INSERT INTO offsets (sha256, name, kind, value, bits, source) "

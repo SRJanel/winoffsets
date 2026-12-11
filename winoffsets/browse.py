@@ -188,6 +188,9 @@ def search(updates: list[Update], text: str) -> list[Update]:
 
 
 UNREAD = "the update package was not read: what this update ships is not known"
+# Said of a file whose PDB Microsoft has not published: byte patterns are all there is.
+NO_PDB = ("its PDB is not on Microsoft's symbol server: only what a byte pattern locates "
+          "is known ('update --retry' asks for the PDB again)")
 
 
 def in_effect(cfg: Config, db: DB, row, modules: list[str]) -> tuple[dict, set[str]]:
@@ -231,7 +234,8 @@ def details(cfg: Config, db: DB, update: Update) -> list[ModuleView]:
                 binary["state"],
                 binary["detail"], carried, db.offsets(binary["sha256"]),
                 binary["verified"] if binary["exact"] is None else binary["exact"],
-                binary["state"] == "ok" and binary["digest"] != cfg.modules[module].digest,
+                binary["state"] in ("ok", "no_pdb")
+                and binary["digest"] != cfg.modules[module].digest,
             )
         )
     return views
@@ -391,11 +395,13 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
             row = db.conn.execute("SELECT * FROM updates WHERE id = ?", (update.id,)).fetchone()
             files, unread = in_effect(cfg, db, row, [module])
             binary = files.get(module, (None, None))[0]
-            absent = None
+            absent = no_pdb = None
             if binary is None:
                 missing = UNREAD if unread else "no file known for these builds"
             elif binary["state"] == "new":
                 missing = "not resolved yet: run 'winoffsets update'"
+            elif binary["state"] == "no_pdb":
+                missing = no_pdb = "the PDB of these builds is not on the symbol server"
             elif binary["state"] != "ok":
                 missing = binary["detail"] or binary["state"]
             elif binary["digest"] != digest:
@@ -405,9 +411,13 @@ def history(cfg: Config, db: DB, updates: list[Update], module: str,
             for name in names:
                 found = values[name].get(binary["sha256"]) if binary is not None else None
                 value, bits, source, why = found or (None, None, None, missing)
-                if why is absent and name in by_pattern:  # the PDB is not all there is for it
+                if why is None or name not in by_pattern:
+                    pass  # it has a value, or the PDB is all there is for it
+                elif why is absent:
                     why = ("neither in the PDB nor located by a pattern in these builds"
                            if name in in_pdb else "no pattern located it in these builds")
+                elif why is no_pdb:
+                    why = f"{no_pdb}, and no pattern located it"
                 last = spans[name][-1] if spans[name] else None
                 if last and last.first.line == update.line and (
                         last.value, last.bits, last.source, last.why) == (value, bits, source, why):

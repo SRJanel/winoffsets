@@ -94,7 +94,7 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
 
     offsets: list[Offset] = []
     notes: list[str] = []
-    missing = {s.name for s in module.symbols}
+    no_pdb: str | None = None
     try:
         with PDB(store.pdb(*pdb_ref)) as pdb:
             for symbol in module.symbols:
@@ -106,7 +106,6 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
                         continue
                     if rva is not None:
                         offsets.append((symbol.name, "symbol", rva, None, "pdb"))
-                        missing.discard(symbol.name)
                         break
             for entry in module.fields:
                 struct_name, member = entry.split(".", 1)
@@ -114,9 +113,9 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
                 if found:
                     offsets.append((entry, "field", found[0], found[1], "pdb"))
     except NotAvailable as exc:
-        if not module.scans:
-            return Result(sha256, "no_pdb", f"PDB {exc}", pdb_ref, hash_verified=hash_verified)
-        notes.append(f"no PDB ({exc})")
+        # Microsoft has not published it, or not yet. The byte patterns are still tried:
+        # what they locate is all there is until the PDB is there.
+        no_pdb = f"PDB {exc}"
     except (OSError, ValueError, struct.error) as exc:
         return Result(sha256, "error", f"PDB: {exc}", pdb_ref, hash_verified=hash_verified)
 
@@ -132,6 +131,11 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
         if rva is not None:
             offsets.append((scan.name, "symbol", rva, None, "scan"))
 
+    if no_pdb:
+        # Not "ok": the file is asked for again with --retry, and nothing reads the
+        # names without a value as names this build does not have.
+        return Result(sha256, "no_pdb", "; ".join([no_pdb, *notes]), pdb_ref, offsets,
+                      hash_verified)
     return Result(sha256, "ok", "; ".join(notes) or None, pdb_ref, offsets, hash_verified)
 
 
@@ -282,7 +286,8 @@ def fill_versions(cfg: Config, db: DB, log=print) -> None:
     another build's version.
     """
     rows = db.conn.execute(
-        "SELECT * FROM binaries WHERE version IS NULL AND state = 'ok' AND verified = 1"
+        "SELECT * FROM binaries WHERE version IS NULL AND state IN ('ok', 'no_pdb') "
+        "AND verified = 1"
     ).fetchall()
     if not rows:
         return

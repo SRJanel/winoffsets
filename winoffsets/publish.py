@@ -193,6 +193,10 @@ few updates without a downloadable x64 package.
 Module or name missing for a build: the binary or its PDB could not be
 downloaded from Microsoft, or the name does not exist in that version
 (_EPROCESS.MitigationFlags starts with Windows 10 1709, for instance).
+A binary whose PDB is not published has its scan rows only. It has a row
+in edrsandblast/ when they give every column of the file, and none
+otherwise: there a 0 says that the name does not exist, not that it is
+unknown.
 
 x64 only. Nothing before Windows 10.
 

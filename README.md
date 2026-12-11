@@ -135,6 +135,7 @@ What the output tells you besides the values:
 | `[this update does not replace it; file from ...]` | The update does not contain the file. What is on disk is the one from the earlier update named, or from the installation media. |
 | `[read from a twin file with another version number]` | See [Twin files](#twin-files). |
 | `pdb` or `pattern` | Read from the PDB, or located by a byte pattern because the PDB is not published. |
+| `[its PDB is not on Microsoft's symbol server: ...]` | The file is known and its PDB is not published. The names a byte pattern locates have a value, the others say `not known without the PDB`. `winoffsets update --retry` asks for the PDB again. |
 | `20348 (RTM)` | That Windows version as first released, before any update. |
 
 If the name or the module you ask for is not tracked, it says so and exits

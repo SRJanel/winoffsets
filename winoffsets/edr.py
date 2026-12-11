@@ -62,9 +62,14 @@ def tables(cfg: Config, db: DB, updates: list[browse.Update]) -> tuple[dict, lis
     for update in updates:
         for view in browse.details(cfg, db, update):
             match = _VERSION.match(view.version or "")
-            if view.module not in wanted or view.state != "ok" or not match:
+            if view.module not in wanted or view.state not in ("ok", "no_pdb") or not match:
                 continue
             ours = {o["name"]: o["value"] for o in view.offsets}
+            # Without its PDB a file has what the byte patterns located and no more. Its
+            # row is written when that is every column: a 0 says that the name does not
+            # exist in the file, which nobody knows of a name that was not looked up.
+            if view.state == "no_pdb" and any(n not in ours for _, n in wanted[view.module][2]):
+                continue
             values = tuple(ours.get(name, 0) for _, name in wanted[view.module][2])
             version = (int(match[1]), int(match[2]))
             known = found[view.module].setdefault(version, values)

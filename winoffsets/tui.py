@@ -398,10 +398,12 @@ class Tui(App):
         """What to say under a file name, and in which ink."""
         if view.state == "new":
             return "not resolved yet (press r)", "warn"
-        if view.state != "ok":
-            return view.detail or view.state, "gap"
         if view.stale:
             return "offsets.toml changed since; values may be incomplete (press r)", "warn"
+        if view.state == "no_pdb":
+            return browse.NO_PDB, "gap"
+        if view.state != "ok":
+            return view.detail or view.state, "gap"
         carried = f"not in this update; file from {view.carried_from}" if view.carried_from else ""
         twin = browse.TWIN if view.verified == 0 else ""
         return "; ".join(filter(None, [carried, twin])), ""

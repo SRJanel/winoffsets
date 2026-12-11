@@ -412,6 +412,27 @@ class BrowseTests(Fixture):
         self.assertEqual(why("OnlyLocated"), "no pattern located it in these builds")
         self.assertEqual(why("_S.Member"), "not in the PDB of these builds")
 
+    def test_history_of_a_file_without_its_pdb_is_what_a_pattern_found_or_that_it_is_missing(self):
+        path = Path(self.tmp.name) / "offsets.toml"
+        path.write_text(CONFIG + "".join(
+            f'\n[[modules."Demo.dll".scan]]\nname = "{name}"\npattern = "48 8D 0D"\n'
+            for name in ("Plain", "Stored")))
+        cfg = load(path)
+        self.db.save_result("c" * 64, "no_pdb", "PDB not on the symbol server",
+                            cfg.modules["demo.dll"].digest, None,
+                            [("Plain", "symbol", 0x30, None, "scan")])
+        names = ["Plain", "Stored", "_S.Member"]
+        spans = browse.history(cfg, self.db, self.find("kb3"), "demo.dll", names)
+        rows = {name: browse.span_as_dict(cfg, spans[name][0]) for name in names}
+        self.assertEqual((rows["Plain"]["value"], rows["Plain"]["source"]), ("0x30", "scan"))
+        self.assertNotIn("why", rows["Plain"])  # it has a value: there is nothing to explain
+        missing = "the PDB of these builds is not on the symbol server"
+        self.assertEqual(rows["_S.Member"]["why"], missing)
+        self.assertEqual(rows["Stored"]["why"], missing + ", and no pattern located it")
+        # Read before offsets.toml last changed, it is to be read again like any other.
+        (view,) = browse.details(self.cfg, self.db, self.find("kb3")[0])
+        self.assertEqual((view.state, view.stale), ("no_pdb", True))
+
     def test_the_release_of_a_later_version_is_placed_at_its_date_among_the_updates(self):
         later = self.db.upsert_update(19041, None, "BASE", "22H2", "2021-01-15")
         self.db.link(later, "demo.dll", "b" * 64)
@@ -462,6 +483,19 @@ class BrowseTests(Fixture):
         self.assertEqual(header, ["demoVersion", "Plain", "_S_Member"])
         self.assertEqual(rows, [["demo_19041-500.dll", "ff", "0"]])  # KB1 and KB2: one row
         self.assertEqual(clashes, [])
+
+    def test_edrsandblast_has_a_row_for_a_file_without_its_pdb_only_when_it_is_whole(self):
+        self.db.save_result("b" * 64, "no_pdb", "PDB not on the symbol server", "x", None,
+                            [("Plain", "symbol", 255, None, "scan")])
+        files = (("Demo.csv", "demo.dll", "demoVersion", (("Plain", "Plain"), ("_S_Member", "_S.Member"))),)
+        with unittest.mock.patch.object(edr, "FILES", files):
+            built, _ = edr.tables(self.cfg, self.db, self.find(""))
+        # A 0 in that file says that the name does not exist in the build, not "unknown".
+        self.assertEqual(built["Demo.csv"][1], [])
+        # When the patterns located every column, nothing of the row is a guess.
+        with unittest.mock.patch.object(edr, "FILES", (files[0][:3] + ((("Plain", "Plain"),),),)):
+            built, _ = edr.tables(self.cfg, self.db, self.find(""))
+        self.assertEqual(built["Demo.csv"][1], [["demo_19041-500.dll", "ff"]])
 
     def test_builds_of_a_shared_line(self):
         cfg = replace(self.cfg, editions=(
@@ -562,6 +596,30 @@ class CommandLineTests(Fixture):
             cli.main(["-c", str(Path(self.tmp.name) / "nowhere.toml"), "19045.900"])
         self.assertEqual(stop.exception.code, 2)
         self.assertIn("not found", err.getvalue())
+
+    def test_a_file_without_its_pdb_says_so_and_shows_what_a_pattern_found(self):
+        db = cli.DB(self.cfg.db_path)
+        db.save_result("c" * 64, "no_pdb", "PDB not on the symbol server",
+                       self.cfg.modules["demo.dll"].digest, None,
+                       [("Plain", "symbol", 0x30, None, "scan")])
+        db.close()
+        code, out, err = self.run_cli("19045.900", "-n", "plain", "-n", "member", "--offline")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines()[-3:], [
+            f"demo.dll  10.0.19041.900  [{browse.NO_PDB}]",
+            f"  {'Plain':<44} 0x{0x30:<10X} pattern",
+            f"  {'_S.Member':<44} {'-':<12} not known without the PDB"])
+        shown = json.loads(self.run_cli("19045.900", "--offline", "--json")[1])
+        module = shown["modules"]["demo.dll"]
+        self.assertEqual((module["state"], module["offsets"]["Plain"]["source"]),
+                         ("no_pdb", "scan"))
+        self.assertIn("the PDB of these builds is not on the symbol server",
+                      self.run_cli("history", "_S.Member", "kb3")[1])
+        # It is not one of the resolved files.
+        status = self.run_cli("status")[1].splitlines()
+        self.assertEqual(status[1:3], [
+            "binaries: 1 no pdb, 2 ok",
+            "demo.dll: 2 binaries resolved, 2/3 offsets found in all of them"])
 
     def test_ambiguous_query_lists_the_candidates(self):
         code, _, err = self.run_cli("19041")
@@ -1202,6 +1260,16 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in program is a shell script")
+class NoteTests(unittest.TestCase):
+    def test_a_file_without_its_pdb_says_so_under_its_name(self):
+        view = browse.ModuleView("demo.dll", "10.0.19041.900", "c" * 64, "no_pdb",
+                                 "PDB not on the symbol server", None, [])
+        self.assertEqual(tui.Tui.note(None, view), (browse.NO_PDB, "gap"))
+        self.assertEqual(tui.Tui.note(None, replace(view, stale=True))[1], "warn")
+        gone = replace(view, state="unavailable", detail="not on the symbol server")
+        self.assertEqual(tui.Tui.note(None, gone), ("not on the symbol server", "gap"))
+
+
 class ClipboardTests(unittest.TestCase):
     def test_copied_means_a_program_took_the_text(self):
         with tempfile.TemporaryDirectory() as tmp:

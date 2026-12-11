@@ -153,9 +153,9 @@ def cmd_status(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         total = db.conn.execute(
             "SELECT COUNT(*) FROM binaries WHERE module = ? AND state = 'ok'", (module.name,)
         ).fetchone()[0]
-        found = dict(db.conn.execute(
+        found = dict(db.conn.execute(  # in the resolved ones: a file without PDB has few
             "SELECT o.name, COUNT(*) FROM offsets o JOIN binaries b ON b.sha256 = o.sha256 "
-            "WHERE b.module = ? GROUP BY o.name", (module.name,)
+            "WHERE b.module = ? AND b.state = 'ok' GROUP BY o.name", (module.name,)
         ).fetchall())
         gaps = [f"{n} {found.get(n, 0)}/{total}" for n in wanted if found.get(n, 0) < total]
         print(f"{module.name}: {total} binaries resolved, {len(wanted) - len(gaps)}/"
@@ -240,6 +240,8 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             state = f"  [not resolved yet: run 'update {again}']"
         elif view.stale:
             state = f"  [offsets.toml changed since these were resolved: run 'update {again}']"
+        elif view.state == "no_pdb":
+            state = f"  [{browse.NO_PDB}]"
         elif view.state == "ok" and view.verified == 0:
             state = f"  [{browse.TWIN}]"
         if view.state == "missing":  # no file at all: the reason is all there is to say
@@ -250,9 +252,10 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             bits = f"  bits {o['bits']}" if o["bits"] else ""
             source = "pattern" if o["source"] == "scan" else o["source"]
             print(f"  {o['name']:<44} 0x{o['value']:<10X} {source}{bits}")
-        if view.state == "ok" and not view.stale:
+        if view.state in ("ok", "no_pdb") and not view.stale:
+            why = "not in this file" if view.state == "ok" else "not known without the PDB"
             for name in absent[view.module]:
-                print(f"  {name:<44} {'-':<12} not in this file")
+                print(f"  {name:<44} {'-':<12} {why}")
     return 0
 
 

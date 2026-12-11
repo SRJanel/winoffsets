@@ -336,8 +336,10 @@ class ResolveTests(Resolving):
     def test_without_a_pdb_the_patterns_are_all_there_is(self):
         self.cache_image()
         result = self.resolved(self.row())
+        # Not "ok", whatever the patterns found: the names without a value are not names
+        # this build does not have, and the PDB is to be asked for again.
         self.assertEqual((result.state, result.detail, result.pdb),
-                         ("ok", "no PDB (not on the symbol server)", self.PDB))
+                         ("no_pdb", "PDB not on the symbol server", self.PDB))
         self.assertEqual(result.offsets, [("Located", "symbol", 0x2040, None, "scan"),
                                           ("Plain", "symbol", 0x2080, None, "scan")])
         self.cache_image(module="bare.dll")
@@ -446,6 +448,7 @@ class ResolveAllTests(Resolving):
 
     def test_one_failure_does_not_stop_the_others_and_is_tried_again_next_time(self):
         self.cache_image()
+        self.cache_pdb()
         self.row()
         with unittest.mock.patch.object(resolve, "resolve_binary",
                                         side_effect=RuntimeError("boom")):
@@ -454,6 +457,24 @@ class ResolveAllTests(Resolving):
         stored = self.db.binary(self.sha)
         self.assertEqual((stored["state"], stored["detail"]), ("error", "RuntimeError: boom"))
         self.assertEqual(resolve.resolve_all(self.cfg, self.db, log=lambda _: None), {"ok": 1})
+
+    def test_a_file_without_its_pdb_keeps_what_the_patterns_found_and_is_asked_again(self):
+        self.cache_image()
+        self.row()
+        self.assertEqual(resolve.resolve_all(self.cfg, self.db, log=lambda _: None), {"no_pdb": 1})
+        stored = self.db.binary(self.sha)
+        self.assertEqual((stored["state"], stored["detail"]),
+                         ("no_pdb", "PDB not on the symbol server"))
+        self.assertEqual({o["name"]: o["source"] for o in self.db.offsets(self.sha)},
+                         {"Located": "scan", "Plain": "scan"})
+        # A plain update leaves it. Asked again, the PDB is there by then: the file is
+        # resolved, and the value of the PDB replaces the one of the pattern.
+        self.assertEqual(resolve.resolve_all(self.cfg, self.db, log=lambda _: None), {})
+        self.cache_pdb()
+        self.assertEqual(resolve.resolve_all(self.cfg, self.db, retry=True, log=lambda _: None),
+                         {"ok": 1})
+        sources = {o["name"]: o["source"] for o in self.db.offsets(self.sha)}
+        self.assertEqual(sources["Plain"], "pdb")
 
     def test_a_file_the_package_flagged_as_a_twin_stays_flagged(self):
         self.cache_image()
