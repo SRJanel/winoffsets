@@ -430,7 +430,10 @@ version.
    23H2 are not in it, nor are the server-only updates of Server 2016, 2019
    and 2025: for those the updates are listed from Microsoft's release
    history pages, and the content is read from the packages of the Update
-   Catalog and from the installation ISO.
+   Catalog and from the installation ISO. Windows 10 1709 has two
+   `win32k.sys`, installed by two components, and 72 of its updates list
+   both: the one kept is the one of the component the first release of the
+   version installs it with.
 2. The file and its PDB are downloaded from the Microsoft symbol server into
    `cache/`.
 3. The offsets are read from the PDB that the file itself references. A name

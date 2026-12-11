@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import gzip
 import json
+from typing import NamedTuple
 
 import requests
 
 from .config import Config
-from .db import DB
+from .db import DB, version_key
 
 INDEX_URL = "https://winbindex.m417z.com/data/by_filename_compressed/{name}.json.gz"
 MACHINE_AMD64 = 0x8664
@@ -36,15 +37,69 @@ def _build_and_ubr(text: str | None) -> tuple[int | None, int | None]:
         return None, None
 
 
-def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int]:
-    """Store one module's index. Returns how many binaries it lists, and in how many updates."""
-    binaries = links = 0
+def _is_x64(entry: dict) -> bool:
+    """Whether an entry of the index is a file of Windows for x64."""
+    machine = (entry.get("fileInfo") or {}).get("machineType")
+    if machine is not None:
+        return machine == MACHINE_AMD64
+    # Winbindex knows the file from the list of an update and could not get the file
+    # itself. The components that install it say what it was built for.
+    built_for = {
+        (assembly.get("assemblyIdentity") or {}).get("processorArchitecture")
+        for kbs in (entry.get("windowsVersions") or {}).values()
+        for kb_info in kbs.values()
+        for assembly in (kb_info.get("assemblies") or {}).values()
+    }
+    return built_for == {"amd64"}
+
+
+class _Listed(NamedTuple):
+    """A file of the module, as one update of one Windows version lists it."""
+    sha256: str
+    version: tuple[int, ...]
+    released: str | None
+    components: frozenset[str]  # the components that install it in that update
+
+
+def _own_components(listed: dict[tuple, list[_Listed]]) -> dict[str, set[str]]:
+    """For each Windows version, the components that install the module's own file.
+
+    Two components can carry a file of one name: Windows 10 1709 has two
+    win32k.sys, the one of the desktop and one described as "Mobile", and each
+    of its updates lists both. Which component is the module's is read from
+    what is not in doubt: the file of the first release and the files of the
+    updates that list a single one, under whichever component they are found.
+    """
+    sure: dict[str, set[str]] = {}
+    for (_, _, _, label), files in listed.items():
+        if len(files) == 1:
+            sure.setdefault(label, set()).add(files[0].sha256)
+    own: dict[str, set[str]] = {}
+    for (_, _, _, label), files in listed.items():
+        for file in files:
+            if file.sha256 in sure.get(label, ()):
+                own.setdefault(label, set()).update(file.components)
+    return own
+
+
+def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int, int]:
+    """Store one module's index.
+
+    Returns how many binaries it lists, in how many updates, and how many of
+    those updates list several files of that name with nothing to tell which
+    one is the module's.
+    """
+    binaries = 0
+    listed: dict[tuple, list[_Listed]] = {}  # (line, UBR, KB, label) -> the files it lists
     for sha256, entry in index.items():
-        info = entry.get("fileInfo") or {}
-        if info.get("machineType") != MACHINE_AMD64:
+        if not _is_x64(entry):
             continue
+        info = entry.get("fileInfo") or {}
         version = (info.get("version") or "").split(" ")[0] or None
-        file_build = int(version.split(".")[2]) if version and version.count(".") >= 3 else None
+        numbers = version_key(version)
+        file_build = numbers[2] if len(numbers) >= 4 else None
+        # A file Winbindex could not get comes without version, timestamp or size. It
+        # is recorded all the same: its update replaces the file of the update before.
         db.upsert_binary(
             sha256, module, version,
             info.get("timestamp"), info.get("virtualSize"), info.get("size"),
@@ -65,10 +120,23 @@ def ingest(cfg: Config, db: DB, module: str, index: dict) -> tuple[int, int]:
                         continue
                 if line is None:
                     continue
-                db.link(db.upsert_update(line, ubr, kb, label, released), module, sha256)
-                links += ubr is not None  # the first release of a version is not an update
+                components = frozenset(
+                    name for assembly in (kb_info.get("assemblies") or {}).values()
+                    if (name := (assembly.get("assemblyIdentity") or {}).get("name")))
+                listed.setdefault((line, ubr, kb, label), []).append(
+                    _Listed(sha256, numbers, released, components))
+    own = _own_components(listed)
+    links = undecided = 0
+    for (line, ubr, kb, label), files in listed.items():
+        if len(files) > 1:
+            kept = [f for f in files if f.components & own.get(label, set())] or files
+            undecided += len(kept) > 1
+            # With nothing to tell them apart, the newer one: always the same one.
+            files = [max(kept, key=lambda f: (f.version, f.sha256))]
+        db.link(db.upsert_update(line, ubr, kb, label, files[0].released), module, files[0].sha256)
+        links += ubr is not None  # the first release of a version is not an update
     db.conn.commit()
-    return binaries, links
+    return binaries, links, undecided
 
 
 def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> None:
@@ -86,7 +154,7 @@ def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> No
             log(f"  {module}: {exc}")
             continue
         had = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module)
-        binaries, links = ingest(cfg, db, module, index)
+        binaries, links, undecided = ingest(cfg, db, module, index)
         new = count("SELECT COUNT(*) FROM binaries WHERE module = ?", module) - had
         new_binaries += new
         read += 1
@@ -94,6 +162,9 @@ def sync(cfg: Config, db: DB, log=print, modules: list[str] | None = None) -> No
         log(f"  {module:<{width}}  {binaries:>6,} {'binary' if binaries == 1 else 'binaries'} "
             f"in {links:>6,} {'update' if links == 1 else 'updates'}"
             + (f"  ({many(new, 'binary is', 'binaries are')} new)" if new else ""))
+        if undecided:
+            log(f"  {'':<{width}}  {many(undecided, 'update lists', 'updates list')} several files "
+                "of this name, and nothing says which one is installed: the newer is kept")
     if not read:
         return
     added = db.conn.execute(

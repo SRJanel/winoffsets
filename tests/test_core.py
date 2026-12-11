@@ -160,6 +160,55 @@ class IndexTests(Fixture):
         self.assertIsNone(self.db.binary("d" * 64))
         self.assertEqual(self.db.binary("b" * 64)["version"], "10.0.19041.500")
 
+    def link(self, kb: str, module: str = "demo.dll") -> str:
+        """The file an update is recorded with for a module."""
+        return self.db.conn.execute(
+            "SELECT f.sha256 FROM update_files f JOIN updates u ON u.id = f.update_id "
+            "WHERE u.kb = ? AND f.module = ?", (kb, module)).fetchone()[0]
+
+    def test_of_two_files_of_one_name_in_an_update_the_one_of_the_first_release_is_kept(self):
+        # Windows 10 1709 has two win32k.sys, installed by two components. Each update
+        # lists both, the first release one: that one is the module's.
+        def by(component, build):
+            return {**kb(build, "2020-10-13"), "assemblies": {
+                f"amd64_{component}": {"assemblyIdentity": {"name": component}}}}
+
+        def listed(component):
+            return {"2004": {"KB7": by(component, "19041.550"), "KB8": by(component, "19041.600")}}
+
+        own, other = "1" * 64, "2" * 64
+        mine = entry("10.0.19041.1", 5, {"2004": {"BASE": {}, **listed("Desktop")["2004"]}})
+        theirs = entry("10.0.19041.1", 6, listed("Mobile"))
+        for module, files in (("first.sys", {own: mine, other: theirs}),
+                              ("last.sys", {other: theirs, own: mine})):  # whichever is read last
+            self.assertEqual(index.ingest(self.cfg, self.db, module, files), (2, 2, 0))
+            self.assertEqual([self.link(k, module) for k in ("BASE", "KB7", "KB8")], [own] * 3)
+        # With nothing to tell them apart it is counted, and the newer file is kept.
+        counts = index.ingest(self.cfg, self.db, "unsure.sys", {
+            "3" * 64: entry("10.0.19041.550", 7, {"2004": {"KB7": by("One", "19041.550")}}),
+            "4" * 64: entry("10.0.19041.500", 8, {"2004": {"KB7": by("Other", "19041.550")}}),
+        })
+        self.assertEqual((counts, self.link("KB7", "unsure.sys")), ((2, 1, 1), "3" * 64))
+
+    def test_a_file_the_index_could_not_get_is_recorded_with_what_is_known_of_it(self):
+        def built_for(arch):
+            return {**kb("19041.800", "2021-01-12"), "assemblies": {"x": {"assemblyIdentity": {
+                "name": "Kernel", "processorArchitecture": arch}}}}
+
+        index.ingest(self.cfg, self.db, "demo.dll", {
+            "9" * 64: {"windowsVersions": {"2004": {"KB5": built_for("amd64")}}},
+            "8" * 64: {"fileInfo": None, "windowsVersions": {"2004": {"KB5": built_for("wow64")}}},
+            "7" * 64: {"windowsVersions": {"2004": {"BASE": {}}}},  # nothing says what it is for
+        })
+        self.assertEqual([self.db.binary(n * 64) for n in "87"], [None, None])
+        row = self.db.binary("9" * 64)
+        self.assertEqual((row["version"], row["timestamp"], row["state"]), (None, None, "new"))
+        # The update replaces the file: the one of the update before is not shown in its place.
+        (update,) = browse.search(browse.list_updates(self.cfg, self.db), "19041.800")
+        (view,) = browse.details(self.cfg, self.db, update)
+        self.assertEqual((view.sha256, view.carried_from), ("9" * 64, None))
+        self.assertEqual(self.link("BASE"), "a" * 64)
+
     def test_editions_sharing_a_line_are_merged(self):
         lines = {u["line"] for u in self.db.updates()}
         self.assertEqual(lines, {19041})

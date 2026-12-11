@@ -1049,6 +1049,25 @@ class IndexTests(Server):
             (12345, 6, "KB2", "unknown-version", "2022-01-01"),  # a version offsets.toml lacks
         })  # KB1 has no build number: it is left out
 
+    def test_two_files_of_one_name_that_nothing_tells_apart_are_said(self):
+        def one(version, stamp, component):
+            return {"fileInfo": {"machineType": 0x8664, "version": version, "timestamp": stamp,
+                                 "virtualSize": 0x9000, "size": 100},
+                    "windowsVersions": {"server-2022": {"KB5005575": {
+                        "updateInfo": {"releaseVersion": "20348.230", "releaseDate": "2021-09-14"},
+                        "assemblies": {component: {"assemblyIdentity": {"name": component}}}}}}}
+
+        self.serve_index("demo.dll", {"a" * 64: one("10.0.20348.230", 7, "One"),
+                                      "b" * 64: one("10.0.20348.200", 8, "Other")})
+        said: list[str] = []
+        index.sync(self.cfg, self.db, log=said.append)
+        self.assertEqual(said[0], "  demo.dll        2 binaries in      1 update  "
+                                  "(2 binaries are new)")
+        self.assertEqual(said[1].strip(), "1 update lists several files of this name, and "
+                                          "nothing says which one is installed: the newer is kept")
+        (update,) = self.db.updates()
+        self.assertEqual(self.files_of(update["id"])["demo.dll"]["sha256"], "a" * 64)
+
     def test_only_the_modules_asked_for_and_a_failure_does_not_stop_the_others(self):
         self.web.pages[index.INDEX_URL.format(name="demo.dll")] = requests.ConnectionError("reset")
         self.serve_index("other.sys", {"b" * 64: self.ENTRY})
