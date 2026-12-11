@@ -120,6 +120,11 @@ winoffsets                      the TUI
 `-m` keeps a module and `-n` a name. Part of the word is enough, case does
 not matter, and both can be repeated. `--json` prints JSON.
 
+Windows 11 24H2 and Server 2025 have the same build number, 26100, and do not
+get every update together. `26100 latest` gives the newest update of the
+build, and says so when it is not the newest of both: `24h2 latest` and
+`server 2025 latest` give each its own.
+
 ```
 winoffsets 26100.4351 -m lsasrv -m wdigest
 winoffsets 26100.4351 -n callback --json

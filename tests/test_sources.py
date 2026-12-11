@@ -5,8 +5,10 @@ The network is a stand-in (builders.Web). The archives are real ones, made and
 read by 7z; the tests that need one are skipped when 7z is not installed.
 """
 
+import contextlib
 import gzip
 import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -19,7 +21,7 @@ from pathlib import Path
 import requests
 
 import builders
-from winoffsets import browse, catalog, index, media, msu, resolve, symsrv, sync
+from winoffsets import browse, catalog, cli, index, media, msu, resolve, symsrv, sync
 from winoffsets.config import load
 from winoffsets.db import DB
 from winoffsets.pe import PE
@@ -653,6 +655,28 @@ class SharedLineTests(Catalog):
         self.assertEqual(browse.terms(updates, "server 2025 2025-06"), ["server 2025", "2025-06"])
         self.assertEqual([u.kb for u in browse.search(updates, "server 2025 2025-06")],
                          ["KB5060842"])
+
+    def test_the_newest_update_of_a_build_two_versions_share_says_whose_it_is_not(self):
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        for ubr, kb, date in ((2033, "KB5044284", "2024-10-08"), (2454, "KB5046740", "2024-11-21")):
+            self.db.link(self.db.upsert_update(26100, ubr, kb, "11-24H2", date),
+                         "demo.dll", "a" * 64)
+        self.sync(only={26100: {"KB5046617"}})  # of the server alone, 2024-11-12
+        updates = browse.list_updates(self.cfg, self.db)
+
+        def pick(query: str) -> tuple[str, str]:
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                chosen = cli._pick(self.cfg, updates, query)
+            return chosen.kb, said.getvalue()
+
+        # 26100 is the build of both: the newest update is not one the server gets.
+        self.assertEqual(pick("26100 latest"), ("KB5046740", (
+            "26100.2454 is the newest update of Windows 11 24H2. The newest of Windows Server "
+            "2025 is 26100.2314 (KB5046617): name the version to get it.\n")))
+        # Asked by its name, a version gets its own newest and nothing is to be said.
+        self.assertEqual(pick("server 2025 latest"), ("KB5046617", ""))
+        self.assertEqual(pick("24h2 latest"), ("KB5046740", ""))
 
 
 class OwnHistoryPageTests(Catalog):

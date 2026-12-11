@@ -28,11 +28,14 @@ def _pick(cfg: Config, updates: list[browse.Update], query: str) -> browse.Updat
               file=sys.stderr)
         return None
     words = query.split()
-    if "latest" in (w.lower() for w in words):  # "20348 latest": the newest match
+    latest = "latest" in (w.lower() for w in words)
+    if latest:  # "20348 latest": the newest match
         rest = " ".join(w for w in words if w.lower() != "latest")
         newest = browse.latest(browse.find(updates, rest))
         if len({u.line for u in newest}) == 1:
-            return max(newest, key=lambda u: (u.released, u.ubr or 0))
+            chosen = max(newest, key=lambda u: (u.released, u.ubr or 0))
+            _other_newest(cfg, browse.terms(updates, rest), chosen, newest)
+            return chosen
         matches = sorted(newest, key=lambda u: u.released, reverse=True)
     else:
         matches = browse.find(updates, query)
@@ -40,11 +43,34 @@ def _pick(cfg: Config, updates: list[browse.Update], query: str) -> browse.Updat
         return matches[0]
     if not matches:
         print(f"No update matches '{query}'.", file=sys.stderr)
+    elif latest:
+        print(f"'{query}' is the newest update of {len(matches)} Windows versions. "
+              "Add a version or a build number:", file=sys.stderr)
+        _table(cfg, matches[:15], sys.stderr)
     else:
         print(f"'{query}' matches {len(matches)} updates. Add the number after the dot, "
               "a KB number, or the word latest:", file=sys.stderr)
         _table(cfg, matches[:15], sys.stderr)
     return None
+
+
+def _other_newest(cfg: Config, typed: list[str], chosen: browse.Update,
+                  newest: list[browse.Update]) -> None:
+    """Say which Windows versions have another newest update than the one given.
+
+    A build number can be that of two versions: 26100 is Windows 11 24H2 and
+    Windows Server 2025, and an update made for the Server alone is not the
+    newest of Windows 11. Nothing is said when the version was asked by name.
+    """
+    if any(t in version.lower() for t in typed for version in chosen.versions):
+        return
+    for other in newest:
+        names = [v for v in other.versions if v not in chosen.versions]
+        if other.id != chosen.id and names:
+            print(f"{browse.label(cfg, chosen)} is the newest update of "
+                  f"{' and '.join(chosen.versions)}. The newest of {' and '.join(names)} is "
+                  f"{browse.label(cfg, other)} ({other.kb}): name the version to get it.",
+                  file=sys.stderr)
 
 
 def _table(cfg: Config, updates: list[browse.Update], out=None) -> None:
