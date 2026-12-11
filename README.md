@@ -2,7 +2,7 @@
 
 A database of Windows offsets per build, and the tool that builds it. An offset is the address (RVA) of a
 symbol such as `lsasrv!LogonSessionList`, or the position of a structure member such as `_EPROCESS.Token`.
-The database holds 210 of them from 18 modules, for 1,379 x64 builds: each cumulative update of Windows 10,
+The database holds 210 of them from 18 modules, for 1,393 x64 builds: each cumulative update of Windows 10,
 Windows 11 and Windows Server 2016 to 2025. They are read from Microsoft's PDBs. The list is not fixed: name
 another module or symbol in `offsets.toml` and the tool resolves it.
 
@@ -159,12 +159,12 @@ Windows 10 1903 - 1909
   18362.207 to 18362.2274        0x360        2019-06-27 to 2022-05-10
 
 Windows 10 2004 - 22H2
-  19041 (RTM) to 19041.7850      0x4B8        2020-05-27 to 2026-11-13
+  19041 (RTM) to 19041.7943      0x4B8        2020-05-27 to 2026-12-10
 ...
 ```
 
-Builds are written with the number their files carry: 19041.7850 is also
-19045.7850. A stretch without a value is listed with the reason. The name is
+Builds are written with the number their files carry: 19041.7943 is also
+19045.7943. A stretch without a value is listed with the reason. The name is
 matched as with `-n`, except that a name typed in full is followed alone.
 Words after it limit the updates, as in a search, and `-m` and `--json` work
 as above:
@@ -224,7 +224,7 @@ winoffsets status -v                               coverage, and the names not f
 The releases page has the whole database as files, for people who do not
 want the tool:
 
-- `offsets.csv` (82 MB), one row per build, module and name
+- `offsets.csv` (83 MB), one row per build, module and name
 - `offsets.json` (39 MB), the same with one object per update
 - `edrsandblast/`, four offset files in the format EDRSandblast reads
 - `MANIFEST.txt`, which describes every column and gives the checksums
@@ -241,8 +241,8 @@ $ jq -r '.[] | select(.builds | index("19045.5965")) | .modules["wdigest.dll"].o
 `NtoskrnlOffsets.csv`, `CiOffsets.csv`, `FltmgrOffsets.csv` and
 `WdigestOffsets.csv` have the headers and the row format of the files in the
 EDRSandblast repository; the rows we have in common are identical byte for
-byte. Ours go further: 1,298 kernel versions against 672, `ci.dll` 625
-against 359, `fltmgr.sys` 150 against 89, `wdigest.dll` 195 against 83.
+byte. Ours go further: 1,305 kernel versions against 672, `ci.dll` 632
+against 359, `fltmgr.sys` 151 against 89, `wdigest.dll` 195 against 83.
 EDRSandblast takes them with `--nt-offsets`, `--ci-offsets`,
 `--fltmgr-offsets` and `--wdigest-offsets`.
 
@@ -470,7 +470,7 @@ read again when you ask for a build, or all at once by `winoffsets update`.
 
 ### Twin files
 
-About a third of the files (2,349 of 7,322) carry the note "read from a twin
+About a third of the files (2,370 of 7,420) carry the note "read from a twin
 file", which is `verified = 0` in the exports.
 
 Microsoft rebuilds many binaries for an update without any change in their
@@ -539,12 +539,17 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
 - x64 only. Nothing before Windows 10. No hotpatch or Insider builds.
 - Updates before July 2016 are not listed, apart from the RTM of each version.
 - Not every name exists in every Windows version. `HalpLMStub` is found in
-  536 of the 1,300 kernels, `_EPROCESS.MitigationFlags` in 906. A name that
+  541 of the 1,307 kernels, `_EPROCESS.MitigationFlags` in 912. A name that
   is not in the PDB of a build is absent for that build. `winoffsets status
   -v` gives the count for each name.
-- 56 of 7,384 files are not on the symbol server, 14 of them kernels
-  (20348.405 and 20348.2652 for instance), and 4 have no PDB. They are listed
-  with the reason.
+- 69 of 7,489 files have no values read from a PDB, and are listed with the
+  reason. 19 are not on the symbol server, 13 of them kernels (20348.405 and
+  20348.2652 for instance). 35 are listed by Winbindex without the timestamp
+  and the size a file is asked for with: 34 files of updates of 2026, and
+  the kernel of 10240.18874. 13 are on the symbol server without their PDB,
+  all of 28000.1896: only what a byte pattern locates is known of them. 2
+  are in their package in a form the tool fails to read (below).
+  `winoffsets status` gives these counts.
 - Server 23H2 has no installation ISO configured, so on its first updates the
   files that had never been serviced are missing. Windows 11 26H1 has the
   same hole for `fltmgr.sys` on its first three updates.
