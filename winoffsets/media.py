@@ -27,16 +27,19 @@ _WIM_PATH = re.compile(
 
 
 def _list(archive: Path) -> list[str]:
-    out = subprocess.run(
-        ["7z", "l", "-ba", "-slt", str(archive)],
+    done = subprocess.run(
+        ["7z", "l", "-ba", "-slt", "--", str(archive)],
         capture_output=True, text=True, errors="replace", timeout=1800,
-    ).stdout
-    return [line[7:] for line in out.splitlines() if line.startswith("Path = ")]
+    )
+    if done.returncode > 1:  # 1 is a warning: the list is there
+        raise OSError(f"7z could not read {archive.name} (exit {done.returncode})")
+    return [line[7:] for line in done.stdout.splitlines() if line.startswith("Path = ")]
 
 
 def _extract(archive: Path, dest: Path, names: list[str]) -> None:
+    # The names come from inside the image: after "--" none of them is read as a switch.
     subprocess.run(
-        ["7z", "x", str(archive), f"-o{dest}", "-y", *names],
+        ["7z", "x", f"-o{dest}", "-y", "--", str(archive), *names],
         capture_output=True, timeout=3600, check=True,
     )
 

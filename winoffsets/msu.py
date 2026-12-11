@@ -23,24 +23,42 @@ _WHOLE = re.compile(r"[/\\]n[/\\][^/\\]+$", re.I)  # entry under n/
 _MAX_DEPTH = 5
 
 
+def _failure(done: subprocess.CompletedProcess) -> str:
+    """What 7z said went wrong, or its exit status when it said nothing."""
+    reason = [l.strip() for l in (done.stderr + done.stdout).splitlines() if "error" in l.lower()]
+    return "; ".join(reason[:3]) or f"exit {done.returncode}"
+
+
 def _list(archive: Path) -> list[str]:
-    out = subprocess.run(
-        ["7z", "l", "-ba", "-slt", str(archive)],
+    done = subprocess.run(
+        ["7z", "l", "-ba", "-slt", "--", str(archive)],
         capture_output=True, text=True, errors="replace", timeout=600,
-    ).stdout
-    return [line[7:] for line in out.splitlines() if line.startswith("Path = ")]
+    )
+    if done.returncode > 1:  # 1 is a warning: the list is there
+        # An archive that cannot be listed is not an archive without the files looked for.
+        raise OSError(f"7z could not read {archive.name}: {_failure(done)}")
+    return [line[7:] for line in done.stdout.splitlines() if line.startswith("Path = ")]
 
 
 def _extract(archive: Path, dest: Path, names: list[str]) -> None:
+    # The names come from inside the package: after "--" none of them is read as a switch.
     done = subprocess.run(
-        ["7z", "x", str(archive), f"-o{dest}", "-y", *names],
+        ["7z", "x", f"-o{dest}", "-y", "--", str(archive), *names],
         capture_output=True, text=True, errors="replace", timeout=1800,
     )
     if done.returncode:
-        reason = [l.strip() for l in (done.stderr + done.stdout).splitlines()
-                  if "error" in l.lower()]
-        raise OSError(f"7z could not extract {archive.name}: "
-                      f"{'; '.join(reason[:3]) or f'exit {done.returncode}'}")
+        raise OSError(f"7z could not extract {archive.name}: {_failure(done)}")
+
+
+def _extracted(folder: Path, name: str) -> Path:
+    """Where the entry *name* of an archive was written under *folder*.
+
+    A name that leads out of the folder ("..", or a path from the root) is refused.
+    """
+    path = (folder / name.replace("\\", "/")).resolve()
+    if not path.is_relative_to(folder.resolve()):
+        raise OSError(f"the package names a file outside of itself: {name!r}")
+    return path
 
 
 _PSF_ENTRY = re.compile(
@@ -166,7 +184,8 @@ def _psf_files(
     _extract(wim, work / "index", ["express.psf.cix.xml"])
     index = work / "index" / "express.psf.cix.xml"
     if not index.is_file():
-        return
+        # Without it nothing of the .psf can be found: that is not "it ships none of them".
+        raise OSError(f"{wim.name} does not list what {psf.name} holds")
     entries = psf_entries(index.read_text(encoding="utf-8", errors="replace"), modules)
     with psf.open("rb") as payload:
         for module, (version, offset, length, kind, sha256, whole) in entries.items():
@@ -205,7 +224,7 @@ def _search(
         for module, (version, path) in wanted.items():
             known = found.get(module)
             if known is None or version_key(version) > version_key(known[0]):
-                data = (out / path.replace("\\", "/")).read_bytes()
+                data = _extracted(out, path).read_bytes()
                 found[module] = (version, expand(data, out / "unwrap")
                                  if _WHOLE.search(path) else data)
     if "_manifest_.cix.xml" in names:
@@ -217,14 +236,14 @@ def _search(
         for module, (version, stored, whole) in entries.items():
             known = found.get(module)
             if known is None or version_key(version) > version_key(known[0]):
-                data = (out / stored).read_bytes()
+                data = _extracted(out, stored).read_bytes()
                 found[module] = (version, expand(data, out / "unwrap") if whole else data)
     for name in names:
         if name.lower().endswith(".psf"):
             index = name[:-4] + ".wim"
             if index in names:
                 _extract(archive, out, [name, index])
-                _psf_files(out / index, out / name, out, modules, found)
+                _psf_files(_extracted(out, index), _extracted(out, name), out, modules, found)
     nested = [
         n for n in names
         if n.lower().endswith((".cab", ".wim"))
@@ -233,7 +252,7 @@ def _search(
     if nested and depth < _MAX_DEPTH:
         _extract(archive, out, nested)
         for name in nested:
-            _search(out / name.replace("\\", "/"), work, modules, depth + 1, found)
+            _search(_extracted(out, name), work, modules, depth + 1, found)
     shutil.rmtree(out, ignore_errors=True)
 
 

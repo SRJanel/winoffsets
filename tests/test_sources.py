@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -932,6 +933,34 @@ class PackageReadingTests(unittest.TestCase):
         with unittest.mock.patch.object(msu, "_ms_delta", return_value=None):
             self.assertEqual(self.psf("PA30"), {"demo.dll": ("10.0.26100.1150", msu.UNREADABLE)})
         self.assertEqual(self.psf("XYZ"), {"demo.dll": ("10.0.26100.1150", msu.UNREADABLE)})
+
+    def test_an_inner_archive_7z_cannot_read_is_an_error_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package, work = Path(tmp) / "KB1.msu", Path(tmp) / "work"
+            package.write_bytes(builders.wim({"Windows10.0-KB1-x64.cab": b"cut short on the way"}))
+            work.mkdir()
+            with self.assertRaisesRegex(OSError, "7z could not read Windows10.0-KB1-x64.cab"):
+                msu.module_files(package, work, {"demo.dll"})
+
+    def test_a_payload_file_without_its_index_is_an_error_not_a_package_that_ships_nothing(self):
+        with self.assertRaisesRegex(OSError, "express.wim does not list what express.psf holds"):
+            self.read({"express.psf": b"-" * 40,
+                       "express.wim": builders.wim({"another.xml": b"<x/>"})})
+
+    def test_a_name_from_inside_a_package_is_neither_a_switch_nor_a_way_out(self):
+        for reader in (msu, media):
+            asked: list[list[str]] = []
+            done = subprocess.CompletedProcess([], 0, "", "")
+            with unittest.mock.patch.object(reader.subprocess, "run",
+                                            lambda args, **more: (asked.append(args), done)[1]):
+                reader._extract(Path("/work/KB1.cab"), Path("/work/out"), ["-oelsewhere", "@list"])
+            (args,) = asked
+            self.assertEqual(args[args.index("--") + 1:], ["/work/KB1.cab", "-oelsewhere", "@list"])
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(msu._extracted(Path(tmp), "a\\b.dll"), Path(tmp).resolve() / "a/b.dll")
+            for name in ("../outside", "/etc/passwd", "a/../../outside"):
+                with self.assertRaisesRegex(OSError, "outside of itself"):
+                    msu._extracted(Path(tmp), name)
 
     @unittest.skipUnless(HAVE_7Z, "7z is not installed")
     def test_a_package_7z_cannot_read_is_an_error_not_a_package_that_ships_nothing(self):
