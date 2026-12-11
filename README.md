@@ -572,6 +572,9 @@ change to `pdb.py` or `resolve.py`, and after `winoffsets update`.
 
 Use the Python that has the packages: `.venv/bin/python` after `install.sh`.
 
+The first set also runs on GitHub at every push, on Python 3.11 and on the
+newest Python (`.github/workflows/tests.yml`).
+
 ## Credits and licence
 
 The file index is [Winbindex](https://winbindex.m417z.com) by m417z, without

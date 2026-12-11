@@ -1,0 +1,30 @@
+# The offline tests: they use no network and no file of Microsoft, and take
+# under a minute. The tests on real files (tests/live) are run by hand.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python the tool supports, and the newest there is.
+        python: ["3.11", "3.x"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      # 7z reads the update packages: without it the tests on real archives would be
+      # skipped. The runner has it; if one day it does not, it is installed, or this fails.
+      - run: command -v 7z || { sudo apt-get update && sudo apt-get install --yes 7zip && command -v 7z; }
+      - run: python -m pip install --disable-pip-version-check -e .
+      - run: python -m unittest discover tests
