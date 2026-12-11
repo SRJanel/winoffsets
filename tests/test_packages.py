@@ -7,6 +7,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import requests
+
 import builders
 from builders import pa30 as _pa30
 from winoffsets import catalog, delta, media, msu
@@ -160,33 +162,33 @@ class PackageTests(unittest.TestCase):
         )
 
     def test_release_table_is_parsed(self):
-        class Session:
-            def get(self, *args, **kwargs):
-                return type("R", (), {"text": (
-                    "<table><tr><td>2021-09-14</td><td>20348.230</td><td>KB5005575</td></tr>"
-                    "<tr><td>2021-09-14</td><td>20348.231</td><td>KB1 hotpatch</td></tr>"
-                    "<tr><td>2024-01-09</td><td>26100.5</td><td>KB2</td></tr></table>"
-                )})()
-
+        page = builders.Web(otherwise=builders.Reply(
+            "<table><tr><td>2021-09-14</td><td>20348.230</td><td>KB5005575</td></tr>"
+            "<tr><td>2021-09-14</td><td>20348.231</td><td>KB1 hotpatch</td></tr>"
+            "<tr><td>2024-01-09</td><td>26100.5</td><td>KB2</td></tr></table>"))
         self.assertEqual(
-            catalog.releases(20348, Session()),
+            catalog.releases(20348, page),
             [catalog.Release("KB5005575", 230, "2021-09-14")],
         )
+
+    def test_a_page_that_is_refused_is_an_error_not_a_page_that_lists_nothing(self):
+        refused = builders.Web(otherwise=builders.Reply("Too many requests", status=429))
+        for read in (lambda: catalog.releases(20348, refused),
+                     lambda: catalog.listed_releases(25398, "https://support.test/x", refused),
+                     lambda: catalog.package_url("KB1", ["server"], refused)):
+            with self.assertRaises(requests.HTTPError):
+                read()
 
 
 class HistoryPageTests(unittest.TestCase):
     def test_support_page_entries(self):
-        class Session:
-            def get(self, *args, **kwargs):
-                return type("R", (), {"text": (
-                    "<a>May 12, 2026&mdash;KB5087541 (OS Build 25398.2330)</a>"
-                    "<a>April 8, 2025\u2014 KB5055527 (OS Build 25398.1551)</a>"
-                    "<a>April 8, 2025\u2014KB5055526 (OS Builds 20348.3453 and 25398.1551) Out-of-band</a>"
-                    "<a>March 1, 2025\u2014KB1 (OS Build 20348.1)</a>"
-                )})()
-
+        page = builders.Web(otherwise=builders.Reply(
+            "<a>May 12, 2026&mdash;KB5087541 (OS Build 25398.2330)</a>"
+            "<a>April 8, 2025\u2014 KB5055527 (OS Build 25398.1551)</a>"
+            "<a>April 8, 2025\u2014KB5055526 (OS Builds 20348.3453 and 25398.1551) Out-of-band</a>"
+            "<a>March 1, 2025\u2014KB1 (OS Build 20348.1)</a>"))
         self.assertEqual(
-            catalog.listed_releases(25398, "url", Session()),
+            catalog.listed_releases(25398, "url", page),
             [
                 catalog.Release("KB5055527", 1551, "2025-04-08"),
                 catalog.Release("KB5055526", 1551, "2025-04-08"),

@@ -462,6 +462,10 @@ class CatalogSyncTests(Catalog):
     def test_a_history_page_that_cannot_be_fetched_is_reported(self):
         self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
         self.assertEqual(self.sync(), ["  Windows Server 2022: no route to host"])
+        # A refusal is not a list without updates either.
+        self.web.pages[catalog.HISTORY_URL] = builders.Reply("Too many requests", status=429)
+        self.assertEqual(self.sync(), ["  Windows Server 2022: 429 Server Error"])
+        self.assertEqual(self.db.updates(), [])
 
     def test_asked_again_a_package_is_read_once_more_when_the_program_it_needed_is_there(self):
         one = {"only": {20348: {"KB5005575"}}}
@@ -786,6 +790,11 @@ class PackageUrlTests(unittest.TestCase):
         only = "url = 'https://catalog.sf.dl.test/c/windows10.0-kb5005039-x64_1.cab';"
         self.assertEqual(self.url([self.SERVER], dialog=only),
                          "https://catalog.sf.dl.test/c/windows10.0-kb5005039-x64_1.cab")
+
+    def test_a_refusal_of_the_catalog_is_an_error_not_a_missing_package(self):
+        refused = builders.Web(otherwise=builders.Reply("Too many requests", status=429))
+        with self.assertRaises(requests.HTTPError):
+            catalog.package_url(self.KB, ["server operating system"], refused)
 
 
 class DownloadTests(unittest.TestCase):

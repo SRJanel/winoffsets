@@ -40,9 +40,15 @@ class Release:
     released: str
 
 
+def _page(resp) -> str:
+    """The text of a page, or the error it is: a refusal is not a page that lists nothing."""
+    resp.raise_for_status()
+    return resp.text
+
+
 def releases(build: int, session: requests.Session) -> list[Release]:
     """Every cumulative update listed for *build* on the release-history page."""
-    html = session.get(HISTORY_URL, headers=HEADERS, timeout=60).text
+    html = _page(session.get(HISTORY_URL, headers=HEADERS, timeout=60))
     found: dict[str, Release] = {}
     for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
         cells = [re.sub(r"<[^>]+>", "", c).strip()
@@ -66,7 +72,7 @@ def listed_releases(build: int, url: str, session: requests.Session) -> list[Rel
 
     Its entries read ``May 12, 2026—KB5087541 (OS Build 25398.2330)``.
     """
-    html = session.get(url, headers=HEADERS, timeout=60).text
+    html = _page(session.get(url, headers=HEADERS, timeout=60))
     text = htmllib.unescape(re.sub(r"<[^>]+>", " ", html))
     found: dict[str, Release] = {}
     for month, day, year, kb, builds in re.findall(
@@ -81,7 +87,7 @@ def listed_releases(build: int, url: str, session: requests.Session) -> list[Rel
 
 def package_url(kb: str, title_words: list[str], session: requests.Session) -> str:
     """Download URL of the x64 package for *kb* whose catalog title has all the words."""
-    page = session.get(SEARCH_URL, params={"q": kb}, headers=HEADERS, timeout=60).text
+    page = _page(session.get(SEARCH_URL, params={"q": kb}, headers=HEADERS, timeout=60))
     candidates, other_x64 = [], []
     for update_id, title in re.findall(
         r'goToDetails\("([a-f0-9-]+)"\)[^>]*>\s*(.*?)\s*</a>', page, re.S
@@ -97,7 +103,7 @@ def package_url(kb: str, title_words: list[str], session: requests.Session) -> s
         raise LookupError(f"{kb}: no matching x64 package in the Update Catalog")
     body = {"updateIDs": '[{"size":0,"languages":"","uidInfo":"%s","updateID":"%s"}]'
             % (candidates[0], candidates[0])}
-    page = session.post(DOWNLOAD_URL, data=body, headers=HEADERS, timeout=60).text
+    page = _page(session.post(DOWNLOAD_URL, data=body, headers=HEADERS, timeout=60))
     links = re.findall(r"https?://[^\s'\"]+\.(?:msu|cab)", page)
     links = [u for u in links if kb.lower() in u.lower()] or links
     if not links:
