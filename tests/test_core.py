@@ -13,6 +13,7 @@ from dataclasses import replace
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 from rich.text import Text
@@ -1089,7 +1090,9 @@ class CommandLineTests(Fixture):
         with unittest.mock.patch("subprocess.run", return_value=answer):
             code, out, _ = self.run_cli("publish", "-o", str(out_dir))
         self.assertEqual((code, out), (
-            0, f"Wrote offsets.csv, offsets.json and MANIFEST.txt to {out_dir}/\n"))
+            0, f"Wrote offsets.csv, offsets.json, edrsandblast/ and MANIFEST.txt to {out_dir}/\n"
+               "For a release: offsets.csv, offsets.json, MANIFEST.txt and edrsandblast.zip, "
+               "which is the edrsandblast folder as one file.\n"))
         manifest = (out_dir / "MANIFEST.txt").read_text()
         self.assertIn(", code abc1234\n", manifest)
         csv_bytes = (out_dir / "offsets.csv").read_bytes()
@@ -1104,9 +1107,24 @@ class CommandLineTests(Fixture):
             self.assertIn(hashlib.sha256((out_dir / "offsets.json").read_bytes()).hexdigest(),
                           manifest)
         self.assertTrue((out_dir / "edrsandblast" / "NtoskrnlOffsets.csv").is_file())
+        # The four files are also one file to attach to a release: the same bytes, under
+        # the names EDRSandblast looks for.
+        zipped = (out_dir / "edrsandblast.zip").read_bytes()
+        with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
+            self.assertEqual(sorted(archive.namelist()), [
+                f"edrsandblast/{module}Offsets.csv"
+                for module in ("Ci", "Fltmgr", "Ntoskrnl", "Wdigest")])
+            for name in archive.namelist():
+                self.assertEqual(archive.read(name), (out_dir / name).read_bytes())
+            # Dated by the newest update they cover (KB3), not by the day they were written.
+            self.assertEqual({entry.date_time for entry in archive.infolist()},
+                             {(2021, 3, 9, 0, 0, 0)})
+        self.assertIn(hashlib.sha256(zipped).hexdigest(), manifest)
         with unittest.mock.patch("subprocess.run", side_effect=FileNotFoundError("git")):
             self.run_cli("publish", "-o", str(out_dir))  # no git on this machine
         self.assertIn(", code unknown\n", (out_dir / "MANIFEST.txt").read_text())
+        # Written again from the same data, the archive is the same file.
+        self.assertEqual((out_dir / "edrsandblast.zip").read_bytes(), zipped)
 
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):

@@ -112,7 +112,9 @@ def cmd_publish(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         commit = ""
     commit = commit or "unknown"
     out = publish.publish(cfg, db, Path(args.out), commit)
-    print(f"Wrote offsets.csv, offsets.json and MANIFEST.txt to {out}/")
+    print(f"Wrote offsets.csv, offsets.json, edrsandblast/ and MANIFEST.txt to {out}/")
+    print("For a release: offsets.csv, offsets.json, MANIFEST.txt and edrsandblast.zip, "
+          "which is the edrsandblast folder as one file.")
     return 0
 
 

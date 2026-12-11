@@ -226,7 +226,7 @@ want the tool:
 
 - `offsets.csv` (83 MB), one row per build, module and name
 - `offsets.json` (39 MB), the same with one object per update
-- `edrsandblast/`, four offset files in the format EDRSandblast reads
+- `edrsandblast.zip`, four offset files in the format EDRSandblast reads
 - `MANIFEST.txt`, which describes every column and gives the checksums
 
 ```

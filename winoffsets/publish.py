@@ -1,4 +1,5 @@
-"""Write the publishable export: offsets.csv, offsets.json and a MANIFEST.txt that explains them."""
+"""Write the publishable export: offsets.csv, offsets.json, the EDRSandblast files and a
+MANIFEST.txt that explains them."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import csv
 import datetime
 import hashlib
 import io
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -24,7 +26,8 @@ updates, Windows 10 1507 and later, client and server.
   offsets.json   same data, one object per update
   edrsandblast/  NtoskrnlOffsets.csv, CiOffsets.csv, FltmgrOffsets.csv and
                  WdigestOffsets.csv in the format EDRSandblast reads: one
-                 row per file version, hex without prefix, 0 when absent
+                 row per file version, hex without prefix, 0 when absent.
+                 edrsandblast.zip is this folder as one file.
 
 {numbers}
 
@@ -204,13 +207,37 @@ x64 only. Nothing before Windows 10.
 CHECKSUMS
 ---------
 SHA-256:
-  offsets.csv    {csv_hash}
-  offsets.json   {json_hash}
+  offsets.csv       {csv_hash}
+  offsets.json      {json_hash}
+  edrsandblast.zip  {zip_hash}
 """
 
 
+def _zipped(folder: Path, names: list[str], newest: str) -> bytes:
+    """The files *names* of a folder as one archive: one file to attach to a release.
+
+    They keep their names, the ones EDRSandblast looks for. The same files give
+    the same archive: nothing is compressed (they are small), and nothing comes
+    from the machine or the clock, they are dated by the newest update they
+    cover.
+    """
+    try:
+        year, month, day = (int(part) for part in newest.split("-"))
+        date = (max(year, 1980), month, day, 0, 0, 0)  # the format has no year before 1980
+    except ValueError:
+        date = (1980, 1, 1, 0, 0, 0)
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_STORED) as archive:
+        for name in sorted(names):
+            entry = zipfile.ZipInfo(f"{folder.name}/{name}", date)
+            entry.create_system = 3  # written as on Unix, wherever this runs
+            entry.external_attr = 0o644 << 16
+            archive.writestr(entry, (folder / name).read_bytes())
+    return data.getvalue()
+
+
 def publish(cfg: Config, db: DB, out_dir: Path, commit: str = "unknown") -> Path:
-    """Write offsets.csv, offsets.json, edrsandblast/ and MANIFEST.txt into *out_dir*."""
+    """Write offsets.csv, offsets.json, edrsandblast/, its .zip and MANIFEST.txt into *out_dir*."""
     out_dir.mkdir(parents=True, exist_ok=True)
     updates = browse.list_updates(cfg, db)
     csv_text = browse.export(cfg, db, updates, "csv")
@@ -218,7 +245,10 @@ def publish(cfg: Config, db: DB, out_dir: Path, commit: str = "unknown") -> Path
     # Written as they are, on any system: the checksums below are those of these bytes.
     (out_dir / "offsets.csv").write_text(csv_text, encoding="utf-8", newline="")
     (out_dir / "offsets.json").write_text(json_text, encoding="utf-8", newline="")
-    edr.write(cfg, db, updates, out_dir / "edrsandblast")
+    written, _ = edr.write(cfg, db, updates, out_dir / "edrsandblast")
+    zipped = _zipped(out_dir / "edrsandblast", list(written),
+                     max((u.released for u in updates if u.released), default=""))
+    (out_dir / "edrsandblast.zip").write_bytes(zipped)
 
     rows = list(csv.DictReader(io.StringIO(csv_text)))
     source = Counter(r["source"] for r in rows)
@@ -238,6 +268,7 @@ def publish(cfg: Config, db: DB, out_dir: Path, commit: str = "unknown") -> Path
         pairs=18,
         csv_hash=hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
         json_hash=hashlib.sha256(json_text.encode("utf-8")).hexdigest(),
+        zip_hash=hashlib.sha256(zipped).hexdigest(),
     )
     (out_dir / "MANIFEST.txt").write_text(manifest, encoding="utf-8")
     return out_dir
