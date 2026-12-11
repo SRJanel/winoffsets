@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import shlex
 import shutil
 from collections.abc import Iterator
@@ -185,6 +186,24 @@ def search(updates: list[Update], text: str) -> list[Update]:
     """Every term must appear (KB, build.UBR, edition, date...)."""
     wanted = terms(updates, text)
     return [u for u in updates if all(t in u.haystack for t in wanted)]
+
+
+_FULL = re.compile(r"\d+\.\d+|kb\d+")  # a build with what follows its dot, or a KB
+
+
+def find(updates: list[Update], text: str) -> list[Update]:
+    """The updates a text names: what `search` finds, less the look-alikes of a full number.
+
+    The search finds what was typed anywhere, "20348.587" in 20348.5870 too. A
+    build or a KB typed in full that is the whole number of some update names
+    those updates, and not the ones whose number only begins or ends with it.
+    """
+    matches = search(updates, text)
+    for term in terms(updates, text):
+        if _FULL.fullmatch(term):
+            whole = [u for u in matches if term in u.haystack.split(" | ")]
+            matches = whole or matches  # part of a number: every update that has it
+    return matches
 
 
 UNREAD = "the update package was not read: what this update ships is not known"

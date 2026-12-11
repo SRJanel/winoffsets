@@ -30,12 +30,12 @@ def _pick(cfg: Config, updates: list[browse.Update], query: str) -> browse.Updat
     words = query.split()
     if "latest" in (w.lower() for w in words):  # "20348 latest": the newest match
         rest = " ".join(w for w in words if w.lower() != "latest")
-        newest = browse.latest(browse.search(updates, rest))
+        newest = browse.latest(browse.find(updates, rest))
         if len({u.line for u in newest}) == 1:
             return max(newest, key=lambda u: (u.released, u.ubr or 0))
         matches = sorted(newest, key=lambda u: u.released, reverse=True)
     else:
-        matches = browse.search(updates, query)
+        matches = browse.find(updates, query)
     if len(matches) == 1:
         return matches[0]
     if not matches:
@@ -111,7 +111,7 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         query = " ".join(args.terms)
 
         def pick(updates: list[browse.Update]) -> list[browse.Update]:
-            found = browse.search(updates, query) if query else updates
+            found = browse.find(updates, query) if query else updates
             return browse.latest(found) if args.latest else found
 
         chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers, log=say)
@@ -324,7 +324,7 @@ def cmd_pull(cfg: Config, db: DB, args: argparse.Namespace) -> int:
 
 
 def cmd_export(cfg: Config, db: DB, args: argparse.Namespace) -> int:
-    updates = browse.search(browse.list_updates(cfg, db), " ".join(args.terms))
+    updates = browse.find(browse.list_updates(cfg, db), " ".join(args.terms))
     if args.format == "edrsandblast":
         counts, clashes = edr.write(cfg, db, updates, Path(args.out or "edrsandblast"))
         for name, rows in counts.items():

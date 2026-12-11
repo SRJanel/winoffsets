@@ -285,6 +285,23 @@ class BrowseTests(Fixture):
         self.assertEqual([u.kb for u in self.find("windows 10 22h2 2021-03")], ["KB3"])
         self.assertEqual([u.kb for u in self.find("rtm")], ["BASE"])
 
+    def test_a_build_or_a_kb_typed_in_full_is_not_the_ones_that_begin_the_same(self):
+        for ubr, name in ((90, "KB30"), (9000, "KB31")):
+            self.db.link(self.db.upsert_update(19041, ubr, name, "2004", "2021-05-11"),
+                         "demo.dll", "c" * 64)
+        self.db.conn.commit()
+        updates = browse.list_updates(self.cfg, self.db)
+        found = lambda text: [u.kb for u in browse.find(updates, text)]  # noqa: E731
+        self.assertEqual([u.kb for u in self.find("19041.90")], ["KB31", "KB3", "KB30"])
+        self.assertEqual(found("19041.90"), ["KB30"])
+        self.assertEqual(found("19045.900"), ["KB3"])  # by the number of another version too
+        self.assertEqual(found("kb3"), ["KB3"])
+        self.assertEqual(found("kb3 2004"), ["KB3"])
+        # Part of a number is still a search: every update that has it.
+        self.assertEqual(found("19041.9"), ["KB31", "KB3", "KB30"])
+        self.assertEqual(found("2021-05"), ["KB31", "KB30"])
+        self.assertEqual(found("kb3 19041.9"), ["KB3"])  # each number for itself
+
     def test_two_kbs_for_one_build_with_the_same_files_are_one_row(self):
         for kb, date, sha in (("KB1b", "2020-09-15", "b"), ("KB0", "2020-09-01", "c")):
             self.db.link(self.db.upsert_update(19041, 500, kb, "2004", date), "demo.dll", sha * 64)
@@ -596,6 +613,18 @@ class CommandLineTests(Fixture):
             cli.main(["-c", str(Path(self.tmp.name) / "nowhere.toml"), "19045.900"])
         self.assertEqual(stop.exception.code, 2)
         self.assertIn("not found", err.getvalue())
+
+    def test_a_build_typed_in_full_is_shown_though_longer_ones_begin_the_same(self):
+        db = cli.DB(self.cfg.db_path)
+        db.link(db.upsert_update(19041, 9000, "KB31", "2004", "2021-05-11"), "demo.dll", "c" * 64)
+        db.conn.commit()
+        db.close()
+        code, out, err = self.run_cli("19041.900", "--offline")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("19041.900 "))
+        code, _, err = self.run_cli("19041.9", "--offline")  # part of a number: a search
+        self.assertEqual(code, 1)
+        self.assertIn("'19041.9' matches 2 updates.", err)
 
     def test_json_names_the_release_of_a_version_as_the_text_does(self):
         db = cli.DB(self.cfg.db_path)
