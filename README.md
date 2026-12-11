@@ -429,6 +429,9 @@ is the slow part.
 `winoffsets update --latest` only does the newest update of each Windows
 version.
 
+An update can be stopped with Ctrl+C. What was read until then is kept, and
+the same command goes on from there.
+
 ## How it works
 
 1. Which file is in which update. For Windows 10 and 11 this comes from the

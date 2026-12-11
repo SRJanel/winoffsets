@@ -499,5 +499,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, f"winoffsets: the database {cfg.db_path} cannot be opened ({exc})\n")
     try:
         return (args.func if args.command else cmd_tui)(cfg, db, args)
+    except KeyboardInterrupt:
+        print("\nStopped. What was read until now is kept: the same command goes on from "
+              "there.", file=sys.stderr)
+        return 130
     finally:
         db.close()

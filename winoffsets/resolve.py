@@ -178,22 +178,29 @@ def resolve_all(
         futures = {
             pool.submit(resolve_binary, store, cfg.modules[r["module"]], r): r for r in rows
         }
-        for done, future in enumerate(as_completed(futures), 1):
-            row = futures[future]
-            module = cfg.modules[row["module"]]
-            try:
-                result = future.result()
-            except Exception as exc:  # keep the batch going; the row is retried next run
-                result = Result(row["sha256"], "error", f"{type(exc).__name__}: {exc}")
-            db.save_result(
-                result.sha256, result.state, result.detail, module.digest,
-                result.pdb, result.offsets, result.hash_verified,
-            )
-            tally[result.state] = tally.get(result.state, 0) + 1
-            if done % 25 == 0 or done == len(rows):
-                store.trim()
-                summary = ", ".join(f"{n} {STATES.get(s, s)}" for s, n in sorted(tally.items()))
-                log(f"  {done} of {len(rows)} done ({summary})")
+        try:
+            for done, future in enumerate(as_completed(futures), 1):
+                row = futures[future]
+                module = cfg.modules[row["module"]]
+                try:
+                    result = future.result()
+                except Exception as exc:  # keep the batch going; the row is retried next run
+                    result = Result(row["sha256"], "error", f"{type(exc).__name__}: {exc}")
+                db.save_result(
+                    result.sha256, result.state, result.detail, module.digest,
+                    result.pdb, result.offsets, result.hash_verified,
+                )
+                tally[result.state] = tally.get(result.state, 0) + 1
+                if done % 25 == 0 or done == len(rows):
+                    store.trim()
+                    summary = ", ".join(
+                        f"{n} {STATES.get(s, s)}" for s, n in sorted(tally.items()))
+                    log(f"  {done} of {len(rows)} done ({summary})")
+        except BaseException:
+            # Stopped (Ctrl-C): the files not begun are dropped. Left to the pool, every
+            # one of them would be downloaded first, and its result thrown away.
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     return tally
 
 

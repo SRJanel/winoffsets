@@ -481,6 +481,24 @@ class ResolveAllTests(Resolving):
         sources = {o["name"]: o["source"] for o in self.db.offsets(self.sha)}
         self.assertEqual(sources["Plain"], "pdb")
 
+    def test_stopped_the_files_not_begun_are_dropped(self):
+        for n in range(40):
+            self.row(f"{n:064x}")
+        begun: list[str] = []
+
+        def slow(store, module, row):
+            begun.append(row["sha256"])
+            time.sleep(0.02)
+            return resolve.Result(row["sha256"], "ok")
+
+        # Ctrl-C comes where the results are stored. Left to the pool, the 39 other files
+        # would all be read first, and what was read of them thrown away.
+        with unittest.mock.patch.object(resolve, "resolve_binary", slow), \
+                unittest.mock.patch.object(self.db, "save_result", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                resolve.resolve_all(self.cfg, self.db, workers=1, log=lambda _: None)
+        self.assertLess(len(begun), 5)
+
     def test_a_file_the_package_flagged_as_a_twin_stays_flagged(self):
         self.cache_image()
         self.cache_pdb()

@@ -681,6 +681,12 @@ class CommandLineTests(Fixture):
         finally:
             os.chmod(folder, 0o755)
 
+    def test_a_run_that_is_stopped_says_so_without_a_traceback(self):
+        with unittest.mock.patch.object(cli.sync, "everything", side_effect=KeyboardInterrupt):
+            code, _, err = self.run_cli("update")
+        self.assertEqual(code, 130)
+        self.assertTrue(err.strip().startswith("Stopped."))
+
     def test_ambiguous_query_lists_the_candidates(self):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)
