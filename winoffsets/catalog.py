@@ -27,6 +27,11 @@ SEARCH_URL = "https://www.catalog.update.microsoft.com/Search.aspx"
 DOWNLOAD_URL = "https://www.catalog.update.microsoft.com/DownloadDialog.aspx"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
+# Why a file of a package has no values, as recorded with it and shown under its name.
+UNREADABLE = "in the update package in a form this tool could not read"
+NEEDS_MS_DELTA = ("in the update package in a form that is read with the ms-delta program, "
+                  "which was not installed")
+
 
 @dataclass(frozen=True)
 class Release:
@@ -174,8 +179,26 @@ def _register(
     if target is None:  # shipped, but which file it is cannot be told
         key = f"unreadable:{module}:{version}"
         db.upsert_binary(key, module, version, None, None, None)
+        # Said with the file from then on. When the program that reads this form was
+        # missing, `update --retry` reads the package again once it is installed.
+        why = NEEDS_MS_DELTA if not payload and msu._ms_delta() is None else UNREADABLE
+        db.conn.execute("UPDATE binaries SET detail = ? WHERE sha256 = ?", (why, key))
         db.link(update_id, module, key, None, version)
         return "could not be read from the package"
+    return _record(db, store, update_id, module, version, target, payload, hints)
+
+
+def _record(
+    db: DB, store: Store, update_id: int, module: str, version: str,
+    target: tuple[int, int, int | None], payload: bytes | None, hints: dict[str, int],
+) -> str:
+    """Fetch an identified file from the symbol server and record it for the update.
+
+    *target* is its timestamp, its size on disk and its size in memory (None
+    when the symbol server has no file for the first two). *payload* is what
+    the package holds of it, or None when the package is not at hand: whether
+    the copy of the symbol server is the very file is then not known.
+    """
     timestamp, file_size, image_size = target
 
     def missing(reason: str) -> str:
@@ -207,7 +230,8 @@ def _register(
     label, sibling = shipped_version(version, pe.file_version(), known and known[0])
     # The package says exactly which file it ships: a full file is that file,
     # a delta carries the hash of the file it produces.
-    exact = payload == data if payload[:2] == b"MZ" else delta.produces(payload, data)
+    exact = None if payload is None else (
+        payload == data if payload[:2] == b"MZ" else delta.produces(payload, data))
     db.upsert_binary(sha256, module, label, timestamp, image_size, len(data))
     proven = (not sibling) if exact is None else exact
     db.conn.execute(
@@ -216,6 +240,66 @@ def _register(
     )
     db.link(update_id, module, sha256, exact, version)
     return "known" if known else "new"
+
+
+def _forget_unused(db: DB) -> None:
+    """Drop the records of files that could not be had, once no update needs them."""
+    db.conn.execute(
+        "DELETE FROM binaries WHERE (sha256 LIKE 'unreadable:%' OR sha256 LIKE 'unlocated:%') "
+        "AND NOT EXISTS (SELECT 1 FROM update_files f WHERE f.sha256 = binaries.sha256)")
+
+
+def _read_again(db: DB, update_id: int) -> set[str]:
+    """The modules of an update worth reading from its package once more.
+
+    Those the package held in a form that is read with the ms-delta program,
+    at a time it was not installed, now that it is.
+    """
+    if msu._ms_delta() is None:
+        return set()
+    return {r[0] for r in db.conn.execute(
+        "SELECT f.module FROM update_files f JOIN binaries b ON b.sha256 = f.sha256 "
+        "WHERE f.update_id = ? AND f.sha256 LIKE 'unreadable:%' AND b.detail LIKE '%ms-delta%'",
+        (update_id,))}
+
+
+def _relocate(db: DB, store: Store, edition: Edition, log, only: set[str] | None) -> None:
+    """Look again for the files of this version's updates that the symbol server did not have.
+
+    What a package said of such a file was kept: its timestamp and its size.
+    The package is not needed to ask the symbol server again.
+    """
+    rows = [r for r in db.conn.execute(
+        "SELECT u.id, u.kb, u.ubr, f.module, f.shipped_version, b.sha256, b.timestamp, "
+        "b.file_size FROM update_files f JOIN updates u ON u.id = f.update_id "
+        "JOIN binaries b ON b.sha256 = f.sha256 WHERE u.line = ? AND u.label = ? "
+        "AND f.sha256 LIKE 'unlocated:%' AND b.timestamp IS NOT NULL AND b.file_size IS NOT NULL "
+        "ORDER BY u.ubr, f.module", (edition.line, edition.label))
+        if only is None or r["kb"] in only]
+    if not rows:
+        return
+    log(f"  {edition.name}: looking again for {_count(len(rows), 'file', 'files')} "
+        "the symbol server did not have...")
+    hints = _gaps(db, edition)
+    for row in rows:
+        name = f"{row['kb']} ({edition.build}.{row['ubr']})"
+        try:
+            image_size = store.locate(row["module"], row["timestamp"], row["file_size"],
+                                      hints.get(row["module"], 0))
+            if image_size is None:
+                log(f"  {name}: {row['module']} is still not on the symbol server")
+                continue
+            outcome = _record(db, store, row["id"], row["module"], row["shipped_version"],
+                              (row["timestamp"], row["file_size"], image_size), None, hints)
+        except (NotAvailable, OSError) as exc:  # no answer: nothing was learnt
+            db.conn.rollback()
+            log(f"  {name}: {exc}")
+            return
+        _forget_unused(db)
+        db.conn.commit()
+        found = outcome in ("new", "known")
+        log(f"  {name}: {row['module']} " + ("found: its offsets are read next" if found
+                                             else outcome))
 
 
 SAY_EVERY = 10  # seconds between two lines on how far a long step is
@@ -292,7 +376,7 @@ def _listed(db: DB, edition: Edition, session: requests.Session, log) -> list[Re
 
 
 def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | None = None,
-                  found: list[Release] | None = None) -> None:
+                  found: list[Release] | None = None, retry: bool = False) -> None:
     session = requests.Session()
     store = Store(cfg.cache_dir, cfg.cache_limit_gb)
     work = cfg.cache_dir / ".packages"
@@ -302,12 +386,19 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         found = _listed(db, edition, session, log)
     if only is not None:
         found = [r for r in found if r.kb in only]
+    if retry:
+        _relocate(db, store, edition, log, only)
+
+    def unread(update_id: int) -> set[str]:
+        """The modules still to look for in the package of an update."""
+        scanned = {row[0] for row in db.conn.execute(
+            "SELECT module FROM package_scans WHERE update_id = ?", (update_id,))}
+        return (modules - scanned) | (_read_again(db, update_id) if retry else set())
+
     need_read = 0
     for r in found:
         uid = db.upsert_update(edition.line, r.ubr, r.kb, edition.label, r.released)
-        scanned = {row[0] for row in db.conn.execute(
-            "SELECT module FROM package_scans WHERE update_id = ?", (uid,))}
-        if modules - scanned:
+        if unread(uid):
             need_read += 1
     if need_read:
         log(f"  {edition.name}: " + ("1 update to read from its package" if need_read == 1
@@ -317,9 +408,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
         update_id = db.upsert_update(
             edition.line, release.ubr, release.kb, edition.label, release.released
         )
-        scanned = {r[0] for r in db.conn.execute(
-            "SELECT module FROM package_scans WHERE update_id = ?", (update_id,))}
-        todo = modules - scanned
+        todo = unread(update_id)
         if not todo:
             continue
         if shutil.which("7z") is None:  # before a package of up to 2 GB is downloaded for nothing
@@ -386,6 +475,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
             "INSERT OR IGNORE INTO package_scans (update_id, module) VALUES (?, ?)",
             [(update_id, m) for m in todo],
         )
+        _forget_unused(db)  # a file read at last no longer needs the record of its absence
         db.conn.commit()
         store.trim()
         # New binaries are the ones whose offsets are still to be read. A file the
@@ -421,12 +511,14 @@ def listing(cfg: Config, db: DB, log=print) -> dict[str, list[Release]]:
 
 
 def sync(cfg: Config, db: DB, log=print, only: dict[int, set[str]] | None = None,
-         listed: dict[str, list[Release]] | None = None) -> None:
+         listed: dict[str, list[Release]] | None = None, retry: bool = False) -> None:
     """Index editions that are configured with ``catalog_title``.
 
     *only* maps a build line to the KBs wanted: other packages are left unread.
     *listed* is what ``listing`` returned, when it was called first: the pages
-    are not fetched a second time.
+    are not fetched a second time. With *retry*, the files that could not be
+    had are looked for again: on the symbol server those it did not have, in
+    their package those that needed a program that was not installed.
     """
     for edition in cfg.editions:
         if not edition.catalog_title or (only is not None and edition.line not in only):
@@ -435,6 +527,6 @@ def sync(cfg: Config, db: DB, log=print, only: dict[int, set[str]] | None = None
             continue  # its page could not be fetched, and that was said
         try:
             _sync_edition(cfg, db, edition, log, None if only is None else only[edition.line],
-                          None if listed is None else listed[edition.label])
+                          None if listed is None else listed[edition.label], retry)
         except requests.RequestException as exc:
             log(f"  {edition.name}: {exc}")

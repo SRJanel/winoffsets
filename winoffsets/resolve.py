@@ -8,6 +8,7 @@ import struct
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+from .catalog import UNREADABLE
 from .config import Config, Module, Scan
 from .db import DB, version_key
 from .pdb import PDB, Ambiguous
@@ -56,9 +57,8 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
         if sha256.startswith("unlocated:"):
             return Result(sha256, "unavailable", "not on the symbol server")
         if sha256.startswith("unreadable:"):
-            return Result(sha256, "unavailable",
-                          "in the update package in a form this tool could not read "
-                          "(the ms-delta program may be missing)")
+            # Why it could not be read was recorded with it, when its package was read.
+            return Result(sha256, "unavailable", row["detail"] or UNREADABLE)
         return Result(sha256, "unavailable", "index has no timestamp/image size")
 
     pe: PE | None = None

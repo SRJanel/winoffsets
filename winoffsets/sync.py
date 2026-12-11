@@ -45,7 +45,7 @@ def everything(cfg: Config, db: DB, *, retry: bool = False, workers: int = 6,
     index.sync(cfg, db, log=log)
     if servers:
         log(SERVERS)
-    catalog.sync(cfg, db, log=log)
+    catalog.sync(cfg, db, log=log, retry=retry)
     media.sync(cfg, db, log=log)
     if not resolve_offsets:
         return {}
@@ -82,7 +82,7 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     for u in chosen:
         wanted.setdefault(u.line, set()).update(kb.strip() for kb in u.kb.split(","))
     # Reads a package only if a module is unread.
-    catalog.sync(cfg, db, log=log, only=wanted, listed=listed)
+    catalog.sync(cfg, db, log=log, only=wanted, listed=listed, retry=retry)
     # The installation media is only worth reading (it may be a 5 GB download)
     # when a chosen update still has no file for some module.
     lacking = {u.label for u in chosen

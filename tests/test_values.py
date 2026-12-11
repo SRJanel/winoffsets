@@ -377,6 +377,11 @@ class ResolveTests(Resolving):
             self.assertEqual(result.state, "unavailable", key)
             self.assertIn(reason, result.detail)
         self.download.assert_not_called()
+        # Why a package could not be read is recorded with the file: that is what is said.
+        self.db.conn.execute("UPDATE binaries SET detail = 'it needed a program' "
+                             "WHERE sha256 LIKE 'unreadable:%'")
+        row = self.db.binary("unreadable:demo.dll:10.0.19041.500")
+        self.assertEqual(self.resolved(row).detail, "it needed a program")
 
     def test_a_pdb_cut_short_is_an_error_to_try_again(self):
         self.cache_image()

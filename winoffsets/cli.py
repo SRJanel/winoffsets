@@ -370,7 +370,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--latest", action="store_true",
                    help="only the newest update of each Windows version")
     p.add_argument("--index-only", action="store_true", help="do not resolve offsets")
-    p.add_argument("--retry", action="store_true", help="retry binaries that failed before")
+    p.add_argument("--retry", action="store_true",
+                   help="ask again for the files and PDBs that could not be had before")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_update)

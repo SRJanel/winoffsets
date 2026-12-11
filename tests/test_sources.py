@@ -184,6 +184,21 @@ class RegisterTests(Server):
         self.assertEqual((row["sha256"], row["timestamp"], row["shipped_version"]),
                          ("unreadable:demo.dll:10.0.20348.261", None, "10.0.20348.261"))
 
+    def test_why_a_file_could_not_be_read_is_recorded_with_it(self):
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value=None):
+            self.register(msu.UNREADABLE)
+        self.assertEqual(self.recorded()["detail"], catalog.NEEDS_MS_DELTA)
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value="/usr/bin/ms-delta"):
+            self.register(msu.UNREADABLE)  # the program is there, and did not read it
+            self.assertEqual(self.recorded()["detail"], catalog.UNREADABLE)
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value=None):
+            self.register(self.image()[:0x50])  # cut short: no program is missing for that
+        self.assertEqual(self.recorded()["detail"], catalog.UNREADABLE)
+        # The resolver says the same of it: the program is not blamed when it was there.
+        resolve.resolve_all(self.cfg, self.db, log=lambda _: None)
+        row = self.recorded()
+        self.assertEqual((row["state"], row["detail"]), ("unavailable", catalog.UNREADABLE))
+
     def missing(self) -> str:
         return f"unlocated:demo.dll:{self.STAMP:08x}:"
 
@@ -446,6 +461,59 @@ class CatalogSyncTests(Catalog):
     def test_a_history_page_that_cannot_be_fetched_is_reported(self):
         self.web.pages[catalog.HISTORY_URL] = requests.ConnectionError("no route to host")
         self.assertEqual(self.sync(), ["  Windows Server 2022: no route to host"])
+
+    def test_asked_again_a_package_is_read_once_more_when_the_program_it_needed_is_there(self):
+        one = {"only": {20348: {"KB5005575"}}}
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", msu.UNREADABLE)}}
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value=None):
+            self.sync(**one)
+            self.read.clear()
+            self.sync(**one, retry=True)  # still not installed: nothing to gain
+        self.assertEqual(self.read, [])
+        image = self.image()
+        sha = self.serve(image)
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", image)}}
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value="/usr/bin/ms-delta"):
+            self.sync(**one)  # a plain update leaves what was read
+            self.assertEqual(self.read, [])
+            self.sync(**one, retry=True)
+        self.assertEqual(self.read, [("KB5005575", {"demo.dll"})])
+        self.assertEqual(self.files_of(self.update("KB5005575")["id"])["demo.dll"]["sha256"], sha)
+        # The record of its absence has no use any more.
+        self.assertIsNone(self.db.binary("unreadable:demo.dll:10.0.20348.230"))
+
+    def test_a_file_no_program_reads_is_not_fetched_again_at_every_retry(self):
+        one = {"only": {20348: {"KB5005575"}}}
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", msu.UNREADABLE)}}
+        with unittest.mock.patch.object(msu, "_ms_delta", return_value="/usr/bin/ms-delta"):
+            self.sync(**one)
+            self.read.clear()
+            self.sync(**one, retry=True)
+        self.assertEqual(self.read, [])  # a package is hundreds of MB
+
+    def test_asked_again_a_file_the_symbol_server_lacked_is_looked_for_without_its_package(self):
+        one = {"only": {20348: {"KB5005575"}}}
+        image = self.image()
+        self.packages = {"KB5005575": {"demo.dll": ("10.0.20348.230", builders.pa30(
+            self.STAMP, len(image), hashlib.md5(image).digest()))}}
+        self.sync(**one)
+        update = self.update("KB5005575")["id"]
+        missing = f"unlocated:demo.dll:{self.STAMP:08x}:{len(image)}"
+        self.assertEqual(self.files_of(update)["demo.dll"]["sha256"], missing)
+        self.read.clear()
+        self.assertEqual(self.sync(**one, retry=True)[-2:], [
+            "  Windows Server 2022: looking again for 1 file the symbol server did not have...",
+            "  KB5005575 (20348.230): demo.dll is still not on the symbol server"])
+        sha = self.serve(image)  # Microsoft has published it since
+        self.assertEqual(self.sync(**one, retry=True)[-1],
+                         "  KB5005575 (20348.230): demo.dll found: its offsets are read next")
+        row = self.files_of(update)["demo.dll"]
+        # Whether it is the very file is what the package said: without it, not known.
+        self.assertEqual((row["sha256"], row["exact"], row["shipped_version"], row["state"]),
+                         (sha, None, "10.0.20348.230", "new"))
+        self.assertIsNone(self.db.binary(missing))
+        self.assertEqual(self.read, [])  # the package itself was not downloaded again
+        self.assertEqual(len(self.sync(**one, retry=True)), 1)  # nothing is left to look for
 
 
 class UnreadPackageTests(Server):
@@ -1133,7 +1201,7 @@ class SyncTests(Server):
         tally = sync.everything(self.cfg, self.db, retry=True, workers=3, log=lambda _: None)
         self.assertEqual(tally, {"ok": 1})
         self.assertEqual(self.calls, [
-            ("index.sync", {}), ("catalog.sync", {}), ("media.sync", {}),
+            ("index.sync", {}), ("catalog.sync", {"retry": True}), ("media.sync", {}),
             ("resolve.resolve_all", {"retry": True, "workers": 3}),
             ("resolve.fill_versions", {}),
         ])
@@ -1154,7 +1222,7 @@ class SyncTests(Server):
         self.assertEqual(([u.kb for u in chosen], tally), (["KB5005575"], {"ok": 1}))
         self.assertEqual(self.calls, [
             ("index.sync", {"modules": ["other.sys"]}),  # never indexed: just added to the file
-            ("catalog.sync", {"only": {20348: {"KB5005575"}}, "listed": None}),
+            ("catalog.sync", {"only": {20348: {"KB5005575"}}, "listed": None, "retry": False}),
             ("media.sync", {"labels": {"server-2022"}}),  # other.sys has no file in that update
             ("resolve.resolve_all", {"retry": False, "workers": 6, "only": {"a" * 64}}),
             # The index lists the newest files without a version: read here too, for these.
@@ -1165,7 +1233,7 @@ class SyncTests(Server):
         # The Server versions are listed before anything is chosen, and from that listing.
         self.assertEqual(self.calls[:3], [
             ("index.sync", {}), ("catalog.listing", {}),
-            ("catalog.sync", {"only": {}, "listed": {"listed": []}}),
+            ("catalog.sync", {"only": {}, "listed": {"listed": []}, "retry": False}),
         ])
 
     def test_an_update_says_what_it_reads_from_where_and_what_its_numbers_are(self):
