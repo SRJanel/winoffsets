@@ -645,6 +645,63 @@ class SharedLineTests(Catalog):
         (only,) = browse.list_updates(self.cfg, self.db)
         self.assertEqual((only.kb, only.label), ("KB5044284", "11-24H2"))
 
+    def test_an_update_known_twice_is_one_though_a_twin_names_its_file_differently(self):
+        # The package named the file after the copy of the symbol server, a twin of it;
+        # the index after the file itself. Two hashes, one update.
+        for label, sha in (("server-2025", "b"), ("11-24H2", "a")):
+            self.db.upsert_binary(sha * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+            self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", label, "2024-10-08"),
+                         "demo.dll", sha * 64)
+        (only,) = browse.list_updates(self.cfg, self.db)
+        self.assertEqual((only.kb, only.label), ("KB5044284", "11-24H2"))
+        self.assertEqual([u.kb for u in browse.find([only], "26100.2033")], ["KB5044284"])
+        # The side that knows more files is the one shown.
+        package = next(u["id"] for u in self.db.updates() if u["label"] == "server-2025")
+        self.db.upsert_binary("c" * 64, "other.sys", "10.0.26100.2033", 2, 2, 2)
+        self.db.link(package, "other.sys", "c" * 64)
+        (only,) = browse.list_updates(self.cfg, self.db)
+        self.assertEqual(only.label, "server-2025")
+
+    def test_what_a_package_could_not_give_is_forgotten_once_the_index_names_the_file(self):
+        # Microsoft lists an update before the index has it: read from its package in
+        # between, with one file that could not be read and one the symbol server lacked.
+        self.packages = {"KB5044284": {
+            "demo.dll": ("10.0.26100.2033", msu.UNREADABLE),
+            "other.sys": ("10.0.26100.2033", builders.pa30(self.STAMP, 0x600, b"\0" * 16))}}
+        self.sync(only={26100: {"KB5044284"}})
+        package = self.update("KB5044284")["id"]
+        gone = {"demo.dll": "unreadable:demo.dll:10.0.26100.2033",
+                "other.sys": f"unlocated:other.sys:{self.STAMP:08x}:1536"}
+        self.assertEqual({m: f["sha256"] for m, f in self.files_of(package).items()}, gone)
+        # The index then names demo.dll for the client version, which gets that update too.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", "11-24H2", "2024-10-08"),
+                     "demo.dll", "a" * 64)
+        self.sync()
+        # Of the two only the file the index does not name is still said to be missing.
+        self.assertEqual({m: f["sha256"] for m, f in self.files_of(package).items()},
+                         {"other.sys": gone["other.sys"]})
+        self.assertIsNone(self.db.binary(gone["demo.dll"]))
+        (shown,) = browse.find(browse.list_updates(self.cfg, self.db), "KB5044284")
+        self.assertEqual(shown.label, "11-24H2")  # the side with a file in hand
+
+    def test_of_an_update_known_twice_the_side_with_more_files_in_hand_is_shown(self):
+        # The index names the new file of an update some days before it says where to get
+        # it. The package, read in between, gave the file itself.
+        self.db.upsert_binary("a" * 64, "demo.dll", None, None, None, None)
+        self.db.save_result("a" * 64, "unavailable", "index has no timestamp/image size", "x",
+                            None, [])
+        self.db.upsert_binary("b" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        for label, sha in (("11-24H2", "a"), ("server-2025", "b")):
+            self.db.link(self.db.upsert_update(26100, 2033, "KB5044284", label, "2024-10-08"),
+                         "demo.dll", sha * 64)
+        (only,) = browse.list_updates(self.cfg, self.db)
+        self.assertEqual(only.label, "server-2025")
+        # Once the index says where the file is, its side is the one shown again.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.26100.2033", 1, 1, 1)
+        (only,) = browse.list_updates(self.cfg, self.db)
+        self.assertEqual(only.label, "11-24H2")
+
     def test_a_version_named_among_other_words_is_not_cut_into_its_words(self):
         for line, ubr, kb, label in ((20348, 3807, "KB5060526", "server-2022"),
                                      (26100, 4349, "KB5060842", "server-2025")):

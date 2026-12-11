@@ -119,16 +119,24 @@ def _merge_rereleases(db: DB, updates: list[Update], servers: set[str]) -> list[
             (update.id,),
         ).fetchall()
 
+    def had(update: Update) -> int:
+        """How many of its files could be had: one that is only named has no values."""
+        return db.conn.execute(
+            "SELECT COUNT(*) FROM update_files f JOIN binaries b ON b.sha256 = f.sha256 "
+            "WHERE f.update_id = ? AND b.state != 'unavailable'", (update.id,)).fetchone()[0]
+
     merged: list[Update] = []
     for update in updates:  # sorted, so same-build rows are adjacent
         last = merged[-1] if merged else None
         same = last and update.ubr is not None and (last.line, last.ubr) == (update.line, update.ubr)
-        if same and last.kb == update.kb and (
-                not (files(last) and files(update)) or files(last) == files(update)):
+        if same and last.kb == update.kb:
             # One update known twice: through the index, and as a Server update read from
-            # its package, which may have given nothing. The one with files is it; with
-            # the same files on both sides, the one of the index.
-            keep, drop = sorted((last, update), key=lambda u: (not files(u), u.label in servers))
+            # its package. The two do not name a file the same way when the symbol server
+            # has a twin of it, and a package may have given nothing: it is one update
+            # all the same. The side that has more files in hand is it (the index names
+            # a new file some days before it says where to get it); the index when both do.
+            keep, drop = sorted((last, update), key=lambda u: (
+                -had(u), -len(files(u)), u.label in servers))
             merged[-1] = replace(keep, haystack=f"{keep.haystack} | {drop.haystack}")
         elif same and files(last) == files(update):
             first, second = sorted((last, update), key=lambda u: u.released)

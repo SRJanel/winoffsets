@@ -282,6 +282,26 @@ def _forget_unused(db: DB) -> None:
         "AND NOT EXISTS (SELECT 1 FROM update_files f WHERE f.sha256 = binaries.sha256)")
 
 
+def _forget_superseded(db: DB, edition: Edition) -> None:
+    """Drop what a package could not give of an update, once the index names the file.
+
+    Microsoft lists an update a day or more before the index has it. Read from
+    its package in between, an update that a client version gets as well is
+    then known twice, and a file the package did not give is one the index has.
+    """
+    db.conn.execute(
+        "DELETE FROM update_files WHERE (sha256 LIKE 'unreadable:%' OR sha256 LIKE 'unlocated:%') "
+        "AND EXISTS (SELECT 1 FROM updates mine JOIN updates theirs ON theirs.line = mine.line "
+        "AND theirs.kb = mine.kb AND theirs.label != mine.label "
+        "JOIN update_files named ON named.update_id = theirs.id "
+        "WHERE mine.id = update_files.update_id AND mine.line = ? AND mine.label = ? "
+        "AND mine.kb != 'BASE' AND named.module = update_files.module "
+        "AND named.sha256 NOT LIKE 'unreadable:%' AND named.sha256 NOT LIKE 'unlocated:%')",
+        (edition.line, edition.label))
+    _forget_unused(db)
+    db.conn.commit()
+
+
 def _read_again(db: DB, update_id: int) -> set[str]:
     """The modules of an update worth reading from its package once more.
 
@@ -415,6 +435,7 @@ def _sync_edition(cfg: Config, db: DB, edition: Edition, log, only: set[str] | N
     work = cfg.cache_dir / ".packages"
     hints = _gaps(db, edition)
     modules = set(cfg.modules)
+    _forget_superseded(db, edition)
     if found is None:
         found = _listed(db, edition, session, log)
     if only is not None:
