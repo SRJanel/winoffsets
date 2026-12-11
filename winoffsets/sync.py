@@ -102,7 +102,7 @@ def incomplete(cfg: Config, db: DB, update: browse.Update) -> bool:
         "SELECT module FROM package_scans WHERE update_id = ?", (update.id,))}
     indexed = {r[0] for r in db.conn.execute("SELECT DISTINCT module FROM binaries")}
     for view in browse.details(cfg, db, update):
-        if view.state == "new" or view.stale:
+        if view.state in ("new", "error") or view.stale:  # an error is tried again
             return True
         if not view.sha256:  # no file: was this module ever looked for?
             if view.module not in indexed:

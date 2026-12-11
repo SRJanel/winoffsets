@@ -548,6 +548,13 @@ class BrowseTests(Fixture):
         pending = self.db.pending({m.name: m.digest for m in self.cfg.modules.values()})
         self.assertTrue(shas <= {r["sha256"] for r in pending} | shas)
 
+    def test_a_failure_is_incomplete_and_a_file_that_is_not_there_is_not(self):
+        digest = self.cfg.modules["demo.dll"].digest
+        kb1 = self.find("KB1")[0]
+        self.db.save_result("b" * 64, "error", "timed out", digest, None, [])
+        self.assertTrue(sync.incomplete(self.cfg, self.db, kb1))  # tried again by a plain update
+        self.db.save_result("b" * 64, "unavailable", "not on the symbol server", digest, None, [])
+        self.assertFalse(sync.incomplete(self.cfg, self.db, kb1))  # only --retry asks again
 
     def test_incomplete_only_when_resolving_could_add_something(self):
         digests = {m.name: m.digest for m in self.cfg.modules.values()}
@@ -1190,17 +1197,18 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 ("Checking for new updates...", "busy"),
                 ("Step one: reading...", "busy"),
                 ("demo.dll   3 binaries in 2 updates", "busy"),
-                ("Up to date (1 binaries resolved)", "ok"),
+                ("Up to date (1 binary resolved)", "ok"),
             ])
 
     async def test_the_bottom_line_reports_a_result_then_an_error_as_written(self):
         async with self.opened() as (app, pilot):
             line = app.query_one("#status")
-            with unittest.mock.patch.object(tui.sync, "some", return_value=([], {"demo.dll": 1})):
+            tally = {"ok": 1, "error": 1}  # one failed: it is not counted as resolved
+            with unittest.mock.patch.object(tui.sync, "some", return_value=([], tally)):
                 await pilot.press("r")
                 await app.workers.wait_for_complete()
                 await pilot.pause()
-            self.assertEqual(app.told, ("19041.900: 1 binaries resolved", "ok"))
+            self.assertEqual(app.told, ("19041.900: 1 binary resolved, 1 not (1 failed)", "ok"))
             self.assertTrue(line.has_class("ok"))
             with unittest.mock.patch.object(tui.sync, "some", side_effect=OSError("cannot read cache/[/]x")):
                 await pilot.press("r")

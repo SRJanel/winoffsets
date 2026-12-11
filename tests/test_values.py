@@ -499,6 +499,13 @@ class ResolveAllTests(Resolving):
                 resolve.resolve_all(self.cfg, self.db, workers=1, log=lambda _: None)
         self.assertLess(len(begun), 5)
 
+    def test_what_became_of_the_binaries_is_said_and_a_failure_is_not_one_resolved(self):
+        self.assertEqual(resolve.outcome({"ok": 18}), "18 binaries resolved")
+        self.assertEqual(resolve.outcome({"ok": 1}), "1 binary resolved")
+        self.assertEqual(resolve.outcome({"ok": 2, "error": 1, "unavailable": 3, "no_pdb": 1}),
+                         "2 binaries resolved, 5 not (1 failed, 1 without a PDB, 3 not available)")
+        self.assertEqual(resolve.outcome({"error": 1}), "0 binaries resolved, 1 not (1 failed)")
+
     def test_a_file_the_package_flagged_as_a_twin_stays_flagged(self):
         self.cache_image()
         self.cache_pdb()

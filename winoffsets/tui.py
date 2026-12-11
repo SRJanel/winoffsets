@@ -22,7 +22,7 @@ from textual.coordinate import Coordinate
 from textual.geometry import Offset
 from textual.widgets import DataTable, Footer, Input, Label, Static
 
-from . import browse, sync
+from . import browse, resolve, sync
 from .config import Config
 from .db import DB
 
@@ -546,7 +546,7 @@ class Tui(App):
         kind = "ok"
         try:
             tally = sync.everything(self.cfg, db, log=self._log)
-            message = f"Up to date ({sum(tally.values())} binaries resolved)"
+            message = f"Up to date ({resolve.outcome(tally)})"
         except Exception as exc:
             message, kind = f"Update failed: {exc}", "error"
         finally:
@@ -560,7 +560,7 @@ class Tui(App):
         try:
             pick = lambda updates: [u for u in updates if u.id == update.id]  # noqa: E731
             _, tally = sync.some(self.cfg, db, pick, refresh_index=False, log=self._log)
-            message = f"{update.build}: {sum(tally.values())} binaries resolved"
+            message = f"{update.build}: {resolve.outcome(tally)}"
         except Exception as exc:
             message, kind = f"Resolve failed: {exc}", "error"
         finally:

@@ -143,6 +143,15 @@ def resolve_binary(store: Store, module: Module, row: sqlite3.Row) -> Result:
 STATES = {"unavailable": "not available", "no_pdb": "without a PDB", "error": "failed"}
 
 
+def outcome(tally: dict[str, int]) -> str:
+    """What became of the binaries of a run: '18 binaries resolved', and the others if any."""
+    done = tally.get("ok", 0)
+    others = ", ".join(f"{n} {STATES.get(state, state)}"
+                       for state, n in sorted(tally.items()) if state != "ok" and n)
+    return (f"{done} {'binary' if done == 1 else 'binaries'} resolved"
+            + (f", {sum(tally.values()) - done} not ({others})" if others else ""))
+
+
 def resolve_all(
     cfg: Config, db: DB, *, retry: bool = False, workers: int = 6, log=print,
     only: set[str] | None = None,

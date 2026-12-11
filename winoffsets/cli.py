@@ -152,7 +152,6 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         if say.said:
             print()
         sorted_updates = sorted(chosen, key=lambda u: (u.line, u.ubr or 0))
-        resolved = sum(tally.values())
         if args.latest:
             _table_latest(cfg, sorted_updates)
         else:
@@ -160,7 +159,7 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         what = "version(s)" if args.latest else "update(s)"  # --latest: one update per version
         # Listed, and something of it could not be fetched this time (a package, a file).
         partial = [browse.label(cfg, u) for u in sorted_updates if sync.incomplete(cfg, db, u)]
-        done = f"{resolved} binaries resolved" if resolved else (
+        done = resolve.outcome(tally) if tally else (
             "nothing resolved" if partial else "all already up to date")
         print(f"{len(chosen)} {what}, {done}.")
         if partial:
