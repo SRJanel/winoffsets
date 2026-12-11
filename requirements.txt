@@ -1,2 +1,3 @@
 requests
-textual>=8.0
+rich>=14.2
+textual>=8.0,<9
