@@ -1409,6 +1409,13 @@ class SyncTests(Server):
             ("index.sync", {}), ("catalog.listing", {}),
             ("catalog.sync", {"only": {}, "listed": {"listed": []}, "retry": False}),
         ])
+        # Told to leave the offsets, the updates are listed with their files and no more.
+        self.calls.clear()
+        chosen, tally = sync.some(self.cfg, self.db, lambda ups: [u for u in ups if u.ubr == 230],
+                                  refresh_index=False, resolve_offsets=False, log=lambda _: None)
+        self.assertEqual(([u.kb for u in chosen], tally), (["KB5005575"], {}))
+        self.assertEqual([name for name, _ in self.calls],
+                         ["index.sync", "catalog.sync", "media.sync"])
 
     def test_an_update_says_what_it_reads_from_where_and_what_its_numbers_are(self):
         # The lines of a step are numbers: what they count and where they come from is

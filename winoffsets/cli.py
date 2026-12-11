@@ -145,7 +145,8 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
             found = browse.find(updates, query) if query else updates
             return browse.latest(found) if args.latest else found
 
-        chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers, log=say)
+        chosen, tally = sync.some(cfg, db, pick, retry=args.retry, workers=args.workers,
+                                  resolve_offsets=not args.index_only, log=say)
         if not chosen:
             print(f"No update matches '{query}'.", file=sys.stderr)
             return 1
@@ -157,6 +158,9 @@ def cmd_update(cfg: Config, db: DB, args: argparse.Namespace) -> int:
         else:
             _table(cfg, sorted_updates)
         what = "version(s)" if args.latest else "update(s)"  # --latest: one update per version
+        if args.index_only:
+            print(f"{len(chosen)} {what} listed with their files; offsets not read (--index-only).")
+            return 0
         # Listed, and something of it could not be fetched this time (a package, a file).
         partial = [browse.label(cfg, u) for u in sorted_updates if sync.incomplete(cfg, db, u)]
         done = resolve.outcome(tally) if tally else (

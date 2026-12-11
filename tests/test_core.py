@@ -694,6 +694,22 @@ class CommandLineTests(Fixture):
         self.assertEqual(code, 130)
         self.assertTrue(err.strip().startswith("Stopped."))
 
+    def test_update_of_a_few_builds_counts_what_was_resolved_and_can_leave_the_offsets(self):
+        asked: dict = {}
+
+        def some(cfg, db, pick, **kwargs):
+            asked.update(kwargs)
+            return pick(browse.list_updates(cfg, db)), {"ok": 1, "error": 1, "no_pdb": 2}
+
+        with unittest.mock.patch.object(cli.sync, "some", some):
+            _, out, _ = self.run_cli("update", "kb3")
+            self.assertEqual(out.splitlines()[-1], "1 update(s), 1 binary resolved, 3 not "
+                                                   "(1 failed, 2 without a PDB).")
+            _, out, _ = self.run_cli("update", "kb3", "--index-only")
+            self.assertFalse(asked["resolve_offsets"])
+            self.assertEqual(out.splitlines()[-1], "1 update(s) listed with their files; "
+                                                   "offsets not read (--index-only).")
+
     def test_ambiguous_query_lists_the_candidates(self):
         code, _, err = self.run_cli("19041")
         self.assertEqual(code, 1)

@@ -56,14 +56,16 @@ def everything(cfg: Config, db: DB, *, retry: bool = False, workers: int = 6,
 
 def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.Update]], *,
          refresh_index: bool = True, retry: bool = False, workers: int = 6,
-         log=print) -> tuple[list[browse.Update], dict[str, int]]:
+         resolve_offsets: bool = True, log=print) -> tuple[list[browse.Update], dict[str, int]]:
     """Resolve only the updates *pick* selects from the list of all updates.
 
     The index is small and is refreshed whole, and the Server versions are
     listed again: an update released since the last run is then known before
     *pick* chooses. With *refresh_index* off, only modules that were never
     indexed (just added to offsets.toml) are fetched.
-    Binaries and PDBs are downloaded for the chosen updates alone.
+    Binaries and PDBs are downloaded for the chosen updates alone, and not at
+    all with *resolve_offsets* off: the updates are then listed with their
+    files, and their offsets are left for a later run.
     """
     listed = None
     if refresh_index:
@@ -88,6 +90,8 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     lacking = {u.label for u in chosen
                if any(not v.sha256 for v in browse.details(cfg, db, u))}
     media.sync(cfg, db, log=log, labels=lacking)
+    if not resolve_offsets:
+        return chosen, {}
     shas = browse.binaries_of(cfg, db, chosen)
     tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log, only=shas)
     # The index lists the newest files without their version: it is read from the files.
