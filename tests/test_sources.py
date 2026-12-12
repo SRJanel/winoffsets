@@ -1075,6 +1075,15 @@ class PackageReadingTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "7z could not read Windows10.0-KB1-x64.cab"):
                 msu.module_files(package, work, {"demo.dll"})
 
+    def test_a_file_a_component_installs_can_be_named_like_an_archive_without_being_one(self):
+        # As in the Server 2022 packages of December 2026: the package is read all the same.
+        guard = self.COMPONENT.format("10.0.20348.6016").replace("demo", "dynamic-image")
+        found = self.read({
+            self.COMPONENT.format("10.0.20348.6016") + "/demo.dll": b"PA30 the file looked for",
+            guard + "/windowsdefenderapplicationguard.wim": b"PA30 not an image 7z can open",
+        })
+        self.assertEqual(found, {"demo.dll": ("10.0.20348.6016", b"PA30 the file looked for")})
+
     def test_a_payload_file_without_its_index_is_an_error_not_a_package_that_ships_nothing(self):
         with self.assertRaisesRegex(OSError, "express.wim does not list what express.psf holds"):
             self.read({"express.psf": b"-" * 40,

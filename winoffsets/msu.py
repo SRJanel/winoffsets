@@ -20,6 +20,9 @@ _COMPONENT = re.compile(
     r"^amd64_[^/\\]+_(\d+\.\d+\.\d+\.\d+)_none_[0-9a-f]+[/\\](?:[fn][/\\])?([^/\\]+)$", re.I
 )
 _WHOLE = re.compile(r"[/\\]n[/\\][^/\\]+$", re.I)  # entry under n/
+# An entry in the folder of a component (architecture_name_key_version_language_hash): a file
+# that component installs.
+_INSTALLED = re.compile(r"^[^/\\]+_\d+\.\d+\.\d+\.\d+_[^_/\\]+_[0-9a-f]+[/\\]", re.I)
 _MAX_DEPTH = 5
 
 
@@ -204,9 +207,17 @@ def _psf_files(
 
 def _search(
     archive: Path, work: Path, modules: set[str], depth: int,
-    found: dict[str, tuple[str, bytes]],
+    found: dict[str, tuple[str, bytes]], installed: bool = False,
 ) -> None:
-    names = _list(archive)
+    try:
+        names = _list(archive)
+    except OSError:
+        if installed:
+            # A file that a component installs can be named like an archive without being
+            # one 7z reads: windowsdefenderapplicationguard.wim in the Server 2022 packages.
+            # It is not one of the archives the package is made of, and is left alone.
+            return
+        raise
     if not names and depth == 0:
         # Nothing to list is 7z failing on the package, or not a package at all.
         # Saying "it ships none of these files" would be wrong for good.
@@ -252,7 +263,8 @@ def _search(
     if nested and depth < _MAX_DEPTH:
         _extract(archive, out, nested)
         for name in nested:
-            _search(_extracted(out, name), work, modules, depth + 1, found)
+            _search(_extracted(out, name), work, modules, depth + 1, found,
+                    installed or bool(_INSTALLED.match(name)))
     shutil.rmtree(out, ignore_errors=True)
 
 
