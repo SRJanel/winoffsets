@@ -2,15 +2,14 @@
 
 A database of Windows offsets per build, and the tool that builds it. An offset is the address (RVA) of a
 symbol such as `lsasrv!LogonSessionList`, or the position of a structure member such as `_EPROCESS.Token`.
-The database holds 210 of them from 18 modules, for 1,393 x64 builds: each cumulative update of Windows 10,
-Windows 11 and Windows Server 2016 to 2025. They are read from Microsoft's PDBs. The list is not fixed: name
-another module or symbol in `offsets.toml` and the tool resolves it.
+The database currently holds 210 offsets from 18 modules, for 1,393 x64 builds: each cumulative update of Windows 10,
+Windows 11 and Windows Server 2016 to 2025. They are read from Microsoft's PDBs; where a PDB is not published yet, byte patterns locate some of the symbols, and such a value is marked `pattern`. **The list is not fixed: name another module or symbol in `offsets.toml` and the tool resolves it.**
 
 The kernel is already well served: [ntoffsets](https://github.com/kernullist/ntoffsets) has every symbol and
 structure of `ntoskrnl.exe` per build, [KernelArchive](https://kernelarchive.com) the kernel and drivers of
 25 builds, [EDRSandblast](https://github.com/wavestone-cdt/EDRSandblast) ships offsets for four files up to
-late 2023. Where winoffsets overlaps with them the values are identical (113,141 compared). It exists for
-what they leave out:
+late 2023. Where winoffsets overlaps with them the values are identical (113,141 compared). Winoffsets exists for
+what other projects leave out:
 
 - user-mode modules: lsasrv, kerberos, msv1_0, ntdll, combase, termsrv...
 - Windows Server 2022 and Server 23H2, missing from Winbindex and from the projects built on it
@@ -20,12 +19,12 @@ what they leave out:
 ```
 $ winoffsets 19045.5965 -n _EPROCESS.Token -n l_LogSessList
 19045.5965  KB5060533  2025-06-10  Windows 10 2004 - 22H2
-Same update and files: 19041.5965, 19042.5965, 19043.5965, 19044.5965 (file versions say 19041)
+Same update and files as 19041.5965, 19042.5965, 19043.5965, 19044.5965. The files are stamped 10.0.19041, not 19045.
 
 ntoskrnl.exe  10.0.19041.5965
   _EPROCESS.Token                              0x4B8        pdb
 
-wdigest.dll  10.0.19041.5915  [read from a twin file with another version number]
+wdigest.dll  10.0.19041.5915  [read from a twin: same timestamp and size as this file]
   l_LogSessList                                0x45488      pdb
 $ winoffsets KB5136487 -m lsasrv --json    # by KB, one module, as JSON
 $ winoffsets history _EPROCESS.Token       # the builds where its value changes
@@ -86,22 +85,22 @@ Fetching new data for Windows Server needs two programs on top: `7z`, and
 
 ## What is tracked right now
 
-This is the content of `offsets.toml` as of November 2026. Edit that file to
+This is the content of `offsets.toml` as of December 2026. Edit that file to
 track more modules and offsets ([how](#tracking-more-modules-and-offsets)).
 
 | Module | Tracked | For instance |
 |---|---|---|
-| `ntoskrnl.exe` | 47 symbols, 52 structure members | `PspCreateProcessNotifyRoutine`, `SeCiCallbacks`, `PsLoadedModuleList`, `_EPROCESS.Token`, `_KTHREAD.PreviousMode` |
-| `ci.dll` | 6 symbols | `g_CiOptions`, `CiValidateImageHeader` |
-| `fltmgr.sys` | 1 symbol, 26 members | `FltGlobals`, `_FLT_FILTER.InstanceList`, `_CALLBACK_NODE.PreOperation` |
-| `ntdll.dll` | 14 symbols, 5 members | `LdrpVectorHandlerList`, `LdrpDllNotificationList` |
-| `lsasrv.dll` | 7 symbols | `LogonSessionList`, `hAesKey`, `h3DesKey`, `InitializationVector` |
-| `wdigest.dll` | 5 symbols | `l_LogSessList`, `g_fParameter_UseLogonCredential` |
+| `ntoskrnl.exe` | 47 symbols, 52 structure members | `PspCreateProcessNotifyRoutine`, `SeCiCallbacks`, `PsLoadedModuleList`, `_EPROCESS.Token`, `_KTHREAD.PreviousMode`, etc. |
+| `ci.dll` | 6 symbols | `g_CiOptions`, `CiValidateImageHeader`, etc. |
+| `fltmgr.sys` | 1 symbol, 26 members | `FltGlobals`, `_FLT_FILTER.InstanceList`, `_CALLBACK_NODE.PreOperation`, etc. |
+| `ntdll.dll` | 14 symbols, 5 members | `LdrpVectorHandlerList`, `LdrpDllNotificationList`, etc. |
+| `lsasrv.dll` | 7 symbols | `LogonSessionList`, `hAesKey`, `h3DesKey`, `InitializationVector`, etc. |
+| `wdigest.dll` | 5 symbols | `l_LogSessList`, `g_fParameter_UseLogonCredential`, etc. |
 | `msv1_0.dll`, `tspkg.dll`, `kerberos.dll`, `cloudap.dll`, `dpapisrv.dll` | 1 symbol each | `NlpActiveLogonListAnchor`, `TSGlobalCredTable`, `KerbGlobalLogonSessionTable`, `g_LogonSessionList`, `g_MasterKeyCacheList` |
-| `combase.dll` | 13 symbols, 7 members | `gSecDesc`, `g_pMTAEmptyCtx` |
-| `termsrv.dll` | 13 symbols | `CDefPolicy::Query`, `CSLQuery::Initialize` |
-| `win32k.sys` | 3 symbols | `W32pServiceTable` |
-| `cryptdll.dll` | 3 symbols | `CDLocateCSystem` |
+| `combase.dll` | 13 symbols, 7 members | `gSecDesc`, `g_pMTAEmptyCtx`, etc. |
+| `termsrv.dll` | 13 symbols | `CDefPolicy::Query`, `CSLQuery::Initialize`, etc. |
+| `win32k.sys` | 3 symbols | `W32pServiceTable`, etc. |
+| `cryptdll.dll` | 3 symbols | `CDLocateCSystem`, etc. |
 | `netio.sys`, `rpcrt4.dll`, `wevtsvc.dll` | 1 symbol each | `gWfpGlobal`, `GlobalRpcServer`, `Channel::ActualProcessEvent` |
 
 A build asked without `-n` prints all of it. `winoffsets status -v` gives the
@@ -134,11 +133,12 @@ What the output tells you besides the values:
 
 | You see | It means |
 |---|---|
-| `Same update and files: ...` | Those build numbers are one and the same update. Windows 10 2004 to 22H2 share their binaries, and so do 1903/1909, 11 22H2/23H2 and 11 24H2/25H2/26H2. |
+| `Same update and files as ...` | Those build numbers are one and the same update. Windows 10 2004 to 22H2 share their binaries, and so do 1903/1909, 11 22H2/23H2 and 11 24H2/25H2/26H2. |
 | `Windows 10 1809 / Server 2019` | Both versions get this update: it is on the list Microsoft publishes for the Server version. Server 2016, 2019 and 2025 have the build number of a client version, but they do not get all of its updates, and some are for them alone. An update is named after the versions that get it: 26100.10248 is `Windows 11 24H2 - 26H2`, 26100.34029 is `Windows Server 2025`. |
+| `The files are stamped 10.0.19041, not 19045.` | The version number written in each file (Explorer: Properties, Details, File version) starts with 10.0.19041, while `winver` on that machine shows 19045. Tools that go by the file version need 19041: EDRSandblast's row for this kernel is `ntoskrnl_19041-5965.exe`. |
 | A file version below the build | The update did not rebuild that file. 19045.5965 runs `wdigest.dll` 10.0.19041.5915. |
 | `[this update does not replace it; file from ...]` | The update does not contain the file. What is on disk is the one from the earlier update named, or from the installation media. |
-| `[read from a twin file with another version number]` | See [Twin files](#twin-files). |
+| `[read from a twin: same timestamp and size as this file]` | The exact file this update installs is not on Microsoft's symbol server. The server keeps one file per timestamp and size and gave another build of it, and the values were read from that one. See [Twin files](#twin-files). |
 | `pdb` or `pattern` | Read from the PDB, or located by a byte pattern because the PDB is not published. |
 | `[its PDB is not on Microsoft's symbol server: ...]` | The file is known and its PDB is not published. The names a byte pattern locates have a value, the others say `not known without the PDB`. `winoffsets update --retry` asks for the PDB again. |
 | `20348 (RTM)` | That Windows version as first released, before any update. |
@@ -153,6 +153,7 @@ version, with a row each time the value changes:
 $ winoffsets history _EPROCESS.Token
 ntoskrnl.exe  _EPROCESS.Token
 
+...
 Windows 10 1903 - 1909
   18362 (RTM) to 18362.145       0x360        2019-05-21 to 2019-05-29
   18362.175                      -            not on the symbol server
@@ -246,7 +247,8 @@ against 359, `fltmgr.sys` 151 against 89, `wdigest.dll` 195 against 83.
 EDRSandblast takes them with `--nt-offsets`, `--ci-offsets`,
 `--fltmgr-offsets` and `--wdigest-offsets`.
 
-`winoffsets export` writes any of these files again from the database.
+`winoffsets export` writes the CSV, the JSON or the four EDRSandblast files again from
+the database, and `winoffsets publish` all of the above into `export/`.
 
 ## Tracking more modules and offsets
 
@@ -278,6 +280,9 @@ symbols = [
 ```
 $ winoffsets 26100.4351 -n LsapCreateLsaLogonSession
 Resolving what is missing for this update...
+  Windows Server 2025: 40 updates on Microsoft's list, 18 shared with Windows 10/11, none new
+Resolving 1 binary (reading offsets from Microsoft's PDB files)...
+  1 of 1 done (1 ok)
 26100.4351  KB5063060  2025-06-11  Windows 11 24H2 - 26H2
 
 lsasrv.dll  10.0.26100.4343
@@ -318,7 +323,7 @@ name. For a bitfield you get the byte offset and the bits as
 `position:length`:
 
 ```
-_HANDLE_TABLE_ENTRY.ObjectPointerBits        0x0          pdb  bits 20:44
+  _HANDLE_TABLE_ENTRY.ObjectPointerBits        0x0          pdb  bits 20:44
 ```
 
 Members need a PDB that contains types. `ntoskrnl.exe`, `ntdll.dll`,
@@ -366,7 +371,7 @@ Otherwise nothing is stored. The value is then shown as `pattern` instead of
 
 `winoffsets scans` runs every pattern on the builds that do have a PDB and
 compares. Run it after writing one. With the patterns shipped (12 symbols in
-9 modules) no build gets a wrong address, and one `kerberos.dll` out of 576
+9 modules) no build gets a wrong address, and one `kerberos.dll` out of 583
 is matched by none.
 
 ### A new Windows version
@@ -470,8 +475,8 @@ read again when you ask for a build, or all at once by `winoffsets update`.
 
 ### Twin files
 
-About a third of the files (2,370 of 7,420) carry the note "read from a twin
-file", which is `verified = 0` in the exports.
+About a third of the files (2,370 of 7,420) carry the note "read from a twin",
+which is `verified = 0` in the exports.
 
 Microsoft rebuilds many binaries for an update without any change in their
 code. The rebuilt file has the same timestamp and the same size as the
@@ -571,7 +576,7 @@ python -m unittest discover tests -v
 ```
 
 `-v` prints the name of each test, which says what it checks. These tests
-need no network (one that tried to use it would fail) and take about 15
+need no network (one that tried to use it would fail) and take about 20
 seconds. The PDBs and binaries they read are built by `tests/builders.py`.
 The update packages and installation images are small archives made with
 `7z`, and the tests that need one are skipped when `7z` is not installed.
