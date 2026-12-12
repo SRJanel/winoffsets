@@ -1163,6 +1163,11 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
         table = app.query_one("#offsets")
         return [[str(cell).strip() for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
+    @staticmethod
+    def keys(app):
+        """The lines of the bar at the bottom: the keys and what each one does."""
+        return [line.strip() for line in str(app.query_one("#keys").render()).split("\n")]
+
     async def test_lists_are_stacked_on_a_narrow_terminal(self):
         async with self.opened(100) as (app, _):
             self.assertTrue(app.query_one("#panes").has_class("stacked"))
@@ -1220,12 +1225,14 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_list_keys_are_letters_in_a_box_and_escape_empties_it(self):
         async with self.opened() as (app, pilot):
-            self.assertTrue(app.check_action("resolve", ()))
+            self.assertTrue(app.check_action("export", ()))
             await pilot.press("/", "r", "e")
             await pilot.pause()
             box = app.query_one("#search")
             self.assertEqual((box.value, app.focused), ("re", box))
-            self.assertFalse(app.check_action("resolve", ()))  # the footer does not offer it here
+            self.assertFalse(app.check_action("export", ()))  # the bar does not offer it here
+            self.assertEqual(self.keys(app),
+                             ["Enter Back to the list   Esc Empty the box   Ctrl+P Themes"])
             await pilot.press("escape")
             await pilot.pause()
             self.assertEqual((box.value, app.focused), ("", box))
@@ -1260,21 +1267,46 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
                 await app.workers.wait_for_complete()
                 await pilot.pause()
             self.assertEqual([told for told in shown if told], [
-                ("Checking for new updates...", "busy"),
+                ("Asking for the Windows updates released since 2021-03-09...", "busy"),
                 ("Step one: reading...", "busy"),
                 ("demo.dll   3 binaries in 2 updates", "busy"),
-                ("Up to date (1 binary resolved)", "ok"),
+                ("No Windows update newer than 2021-03-09 yet (1 binary resolved)", "ok"),
             ])
+
+    async def test_an_update_that_lists_new_windows_updates_says_how_many(self):
+        def everything(cfg, db, log):
+            db.upsert_update(19041, 950, "KB4", "2004", "2021-04-13")
+            db.conn.commit()
+            return {"ok": 2}
+
+        async with self.opened(122) as (app, pilot):
+            with unittest.mock.patch.object(tui.sync, "everything", everything):
+                await pilot.press("U")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+            self.assertEqual(app.told, ("1 new Windows update listed (2 binaries resolved)", "ok"))
+            # The key now names the day of the newest update there is.
+            self.assertIn("Shift+U Fetch Windows updates after 2021-04-13 (slow)",
+                          self.keys(app)[0])
+            with unittest.mock.patch.object(tui.sync, "everything", lambda cfg, db, log: {}):
+                await pilot.press("U")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+            self.assertEqual(app.told, (
+                "No Windows update newer than 2021-04-13 yet (no new file to read)", "ok"))
 
     async def test_the_bottom_line_reports_a_result_then_an_error_as_written(self):
         async with self.opened() as (app, pilot):
             line = app.query_one("#status")
+            app.query_one("#search").value = "base"  # the release: its file was never read
+            await pilot.pause()
             tally = {"ok": 1, "error": 1}  # one failed: it is not counted as resolved
             with unittest.mock.patch.object(tui.sync, "some", return_value=([], tally)):
                 await pilot.press("r")
                 await app.workers.wait_for_complete()
                 await pilot.pause()
-            self.assertEqual(app.told, ("19041.900: 1 binary resolved, 1 not (1 failed)", "ok"))
+            self.assertEqual(app.told,
+                             ("19041 (RTM): 1 binary resolved, 1 not (1 failed)", "ok"))
             self.assertTrue(line.has_class("ok"))
             with unittest.mock.patch.object(tui.sync, "some", side_effect=OSError("cannot read cache/[/]x")):
                 await pilot.press("r")
@@ -1381,7 +1413,9 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             with contextlib.chdir(self.tmp.name):
                 await pilot.press("e")
                 await pilot.pause()
-                self.assertEqual(app.told, ("Wrote offsets_19041.900_KB3.json", "ok"))
+                self.assertEqual(app.told, (
+                    "Wrote the offsets of 19041.900 to "
+                    f"{Path('offsets_19041.900_KB3.json').resolve()}", "ok"))
                 written = json.loads(Path("offsets_19041.900_KB3.json").read_text())
                 self.assertEqual(written["kb"], "KB3")
                 refused = PermissionError(13, "Permission denied")
@@ -1392,11 +1426,99 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.is_running)
             self.assertEqual(app.stem(browse.search(app.all_updates, "rtm")[0]), "19041_BASE")
 
-    async def test_shift_keys_are_spelled_out_and_the_long_action_is_announced(self):
+    async def test_the_keys_say_in_full_what_they_do_on_two_lines(self):
         async with self.opened(122) as (app, _):
-            legend = {key.key_display: key.description for key in app.query("FooterKey")}
-            self.assertEqual(legend["Shift+P"], "with PDBs")
-            self.assertEqual(legend["Shift+U"], "Update all (takes time)")
+            self.assertEqual(self.keys(app), [
+                "/ Search updates   f Filter offsets   "
+                "Shift+U Fetch Windows updates after 2021-03-09 (slow)   q Quit   Ctrl+P Themes",
+                "For 19041.900:   e Export JSON   p Download tracked binaries   "
+                "Shift+P Download binaries and PDBs   Click Copy a value",
+            ])
+            bar = app.query_one("#keys")
+            self.assertEqual(bar.size.height, 2)
+            # Nothing after the last key of a line: a line as wide as the screen is not cut.
+            self.assertLessEqual(max(map(len, str(bar.render()).split("\n"))), bar.size.width - 2)
+
+    async def test_no_key_is_cut_on_a_narrow_terminal(self):
+        async with self.opened(80) as (app, _):
+            lines = self.keys(app)
+            # A long one is on a line of its own, and the short ones that follow it are not.
+            self.assertEqual(lines, [
+                "/ Search updates   f Filter offsets   q Quit   Ctrl+P Themes",
+                "Shift+U Fetch Windows updates after 2021-03-09 (slow)",
+                "For 19041.900:   e Export JSON   p Download tracked binaries",
+                "Shift+P Download binaries and PDBs   Click Copy a value",
+            ])
+            self.assertEqual(app.query_one("#keys").size.height, len(lines))
+            self.assertLessEqual(max(map(len, lines)), 78)
+
+    async def test_the_keys_of_an_update_follow_what_is_selected_and_what_has_the_focus(self):
+        async with self.opened(122) as (app, pilot):
+            self.assertFalse(app.check_action("resolve", ()))  # KB3 lacks nothing
+            self.assertNotIn("r Fetch", self.keys(app)[1])
+            app.query_one("#search").value = "base"  # the release: its file was never read
+            await pilot.pause()
+            self.assertTrue(app.check_action("resolve", ()))
+            self.assertTrue(self.keys(app)[1].startswith(
+                "For 19041 (RTM):   r Fetch its missing offsets   e Export JSON"))
+            app.query_one("#search").value = "no such update"
+            await pilot.pause()
+            self.assertEqual(len(self.keys(app)), 1)  # nothing is selected: no line for it
+            self.assertFalse(app.check_action("export", ()))
+            app.query_one("#search").value = ""
+            app.set_focus(app.query_one("#offsets"))
+            await pilot.pause()
+            self.assertTrue(
+                self.keys(app)[1].startswith("For 19041.900:   Enter Copy a value   e "))
+            self.assertNotIn("Click", self.keys(app)[1])
+
+    async def test_a_click_on_a_key_presses_it_and_the_pointer_is_told_more(self):
+        async with self.opened(122) as (app, pilot):
+            bar = app.query_one("#keys")
+            where = {key: (start, number) for number, line in enumerate(bar.spots)
+                     for start, _, key, _ in line}
+            await pilot.hover("#keys", offset=where["f"])
+            self.assertIn("name, module or value", bar.tooltip)
+            await pilot.click("#keys", offset=where["f"])
+            await pilot.pause()
+            self.assertEqual(app.focused.id, "filter")
+            await pilot.press("enter")
+            with contextlib.chdir(self.tmp.name):
+                await pilot.click("#keys", offset=where["e"])
+                await pilot.pause()
+                self.assertTrue(Path("offsets_19041.900_KB3.json").exists())
+            await pilot.hover("#keys", offset=(0, 0))  # the margin: no key, nothing to tell
+            self.assertIsNone(bar.tooltip)
+
+    async def test_the_keys_that_download_are_dimmed_while_a_download_goes_on(self):
+        async with self.opened(122) as (app, pilot):
+            app.work_on(True)
+            await pilot.pause()
+            self.assertIsNone(app.check_action("pull", (False,)))  # shown, and not to be pressed
+            self.assertTrue(app.check_action("export", ()))
+            dimmed = {key for line in app.query_one("#keys").spots for _, _, key, _ in line}
+            self.assertEqual(dimmed & {"p", "P", "U", "e"}, {"e"})  # a click does nothing there
+            self.assertIn("p Download tracked binaries", self.keys(app)[1])
+            app.work_on(False)
+            await pilot.pause()
+            self.assertTrue(app.check_action("pull", (False,)))
+
+    async def test_a_download_says_what_it_fetches_and_where_it_went(self):
+        async with self.opened() as (app, pilot):
+            shown, say = [], app.say
+            with contextlib.chdir(self.tmp.name), \
+                    unittest.mock.patch.object(tui.browse, "pull", return_value=["a", "b"]), \
+                    unittest.mock.patch.object(app, "say", lambda *told: (shown.append(told),
+                                                                         say(*told))[1]):
+                await pilot.press("P")
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                folder = Path("pulled/19041.900_KB3").resolve()
+            self.assertEqual([told for told in shown if told], [
+                ("Downloading the tracked binaries and their PDBs of 19041.900 into "
+                 "pulled/19041.900_KB3/...", "busy"),
+                (f"2 files downloaded into {folder}/", "ok"),
+            ])
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in program is a shell script")

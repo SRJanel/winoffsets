@@ -20,7 +20,7 @@ from textual.color import Color
 from textual.containers import Horizontal, Vertical
 from textual.coordinate import Coordinate
 from textual.geometry import Offset
-from textual.widgets import DataTable, Footer, Input, Label, Static
+from textual.widgets import DataTable, Input, Label, Static
 
 from . import browse, resolve, sync
 from .config import Config
@@ -34,6 +34,7 @@ INK = {
     "warn": "text-warning",     # located by a byte pattern, or waiting for r
     "gap": "text-error",        # no value can be had for this file
     "plain": "foreground",
+    "key": "footer-key-foreground",  # a key to press, in the bar at the bottom
 }
 MATCH = Style(underline=True, dim=False)  # what was typed, in the colour it is found in
 QUIET = Style(dim=True)
@@ -57,6 +58,12 @@ CLIPBOARDS = (
 )
 
 
+def lacking(view: browse.ModuleView) -> bool:
+    """A file r can still get something for: not read yet, read before offsets.toml changed,
+    failed, or not known at all."""
+    return view.stale or view.state in ("new", "error", "missing")
+
+
 def to_clipboard(text: str) -> bool:
     """Hand *text* to the first clipboard program that takes it. False when none did."""
     for command, display in CLIPBOARDS:
@@ -75,9 +82,9 @@ class Box(Input):
     """The input line of a pane. Letters are text here, so the list keys are off."""
 
     BINDINGS = [
-        Binding("enter", "leave", "Back to the list"),
+        Binding("enter", "leave", "Back to the list", key_display="Enter"),
         Binding("down", "below", "Down", show=False),
-        Binding("escape", "clear", "Clear"),
+        Binding("escape", "clear", "Empty the box", key_display="Esc"),
     ]
 
     def action_leave(self) -> None:
@@ -96,7 +103,7 @@ class Box(Input):
 class Offsets(DataTable):
     """The offsets of the selected update. A click or Enter on a line copies its value."""
 
-    BINDINGS = [Binding("enter", "copy", "Copy")]
+    BINDINGS = [Binding("enter", "copy", "Copy a value", key_display="Enter")]
 
     def on_click(self, event: events.Click) -> None:
         self.app.copy_value(event.style.meta.get("row", -1), event.screen_offset)
@@ -105,6 +112,105 @@ class Offsets(DataTable):
         # No pointer to show the hint at: it goes next to the line.
         line = self.region.y + 1 + self.cursor_row - round(self.scroll_y)
         self.app.copy_value(self.cursor_row, Offset(self.region.x + 2, line))
+
+
+class Keys(Static):
+    """The keys, and in full what each one does, on as many lines as the width takes.
+
+    Textual's own footer is one line and cuts what does not fit, and what these keys do
+    does not fit one line. The keys that act on the selected update are lines of their
+    own, which start with its build number.
+    """
+
+    GAP = 3  # spaces between two keys
+    PALETTE = ("Ctrl+P", "Themes")  # Textual's own words for it are "^p palette"
+    CLICK = ("Click", "Copy a value", "",
+             "A click on a value copies it, and so does Enter once the offsets have the focus")
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        # Where the keys are, line by line (from, to, key, what a pointer left there is
+        # told): for a click and for the tooltip.
+        self.spots: list[list[tuple[int, int, str, str]]] = []
+
+    def on_mount(self) -> None:
+        self.screen.bindings_updated_signal.subscribe(self, lambda _screen: self.draw())
+
+    def on_unmount(self) -> None:
+        self.screen.bindings_updated_signal.unsubscribe(self)
+
+    def on_resize(self) -> None:
+        self.draw()
+
+    def draw(self) -> None:
+        app = self.app
+        active = self.screen.active_bindings
+        general, selected = [], []
+        copies = False  # Enter copies a value: the offsets have the focus
+        for _node, binding, enabled, tooltip in active.values():
+            if binding.show:
+                action = binding.action.partition("(")[0]
+                copies = copies or action == "copy"
+                row = selected if action in app.UPDATE_KEYS or action == "copy" else general
+                shown = app.get_key_display(binding)
+                row.append((shown, app.says(binding), binding.key, tooltip, enabled))
+        if app.ENABLE_COMMAND_PALETTE and app.COMMAND_PALETTE_BINDING in active:
+            palette = active[app.COMMAND_PALETTE_BINDING].binding
+            general.append((*self.PALETTE, palette.key, palette.tooltip, True))
+        if selected and not copies:
+            selected.append((*self.CLICK, True))
+
+        ink = app.ink.get("key", Style()) + Style(bold=True)
+        width = max((self.size.width or app.size.width) - 2, 20)
+        lines: list[list[tuple[Text, str, str]]] = []
+        for head, row in (("", general), (f"For {app.selected_as}:", selected)):
+            if not row:
+                continue
+            first = len(lines)
+            lines.append([(Text(head, style=QUIET), "", "")] if head else [])
+            for shown, what, key, tooltip, enabled in row:
+                piece = Text.assemble((shown, ink), f" {what}")
+                if not enabled:  # it cannot be done now: a download is going on
+                    piece.stylize(QUIET)
+                # On the first line of its row that has the room: a long one does not send
+                # the short ones that follow it to a line of their own.
+                for line in lines[first:]:
+                    taken = sum(len(p) for p, _, _ in line) + self.GAP * len(line)
+                    if not line or taken + len(piece) <= width:
+                        break
+                else:
+                    line = []
+                    lines.append(line)
+                line.append((piece, key if enabled else "", tooltip or ""))
+
+        text, self.spots = Text(), []
+        for number, line in enumerate(lines):
+            spots, column = [], 1
+            text.append("\n " if number else " ")
+            for piece, key, tooltip in line:
+                if spots:
+                    text.append(" " * self.GAP)
+                spots.append((column, column + len(piece), key, tooltip))
+                text.append_text(piece)
+                column += len(piece) + self.GAP
+            self.spots.append(spots)
+        self.update(text)
+
+    def spot(self, event: events.MouseEvent) -> tuple[str, str]:
+        """The key under the pointer and what is told of it; two empty strings off any key."""
+        if 0 <= event.y < len(self.spots):
+            for start, end, key, tooltip in self.spots[event.y]:
+                if start <= event.x < end:
+                    return key, tooltip
+        return "", ""
+
+    def on_click(self, event: events.Click) -> None:
+        key = self.spot(event)[0]
+        if key:
+            self.app.simulate_key(key)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        self.tooltip = self.spot(event)[1] or None
 
 
 class Tui(App):
@@ -144,34 +250,46 @@ class Tui(App):
     #status.busy { color: $text-accent; }
     #status.ok { color: $text-success; }
     #status.error { color: $text-error; }
+    #keys {
+        height: auto; background: $footer-background; color: $footer-foreground;
+        text-wrap: nowrap; text-overflow: ellipsis;
+    }
     #hint {
         layer: above; position: absolute; width: auto; height: 1; padding: 0 1; display: none;
         background: $success-muted; color: $foreground;
     }
     #hint.unsure { background: $warning-muted; }
     """
+    # What a key does is said in full: the bar at the bottom is read without the README.
     BINDINGS = [
-        Binding("/", "focus('search')", "Search",
+        Binding("/", "focus('search')", "Search updates",
                 tooltip="Search the updates: build, KB, Windows version, date"),
-        Binding("f", "focus('filter')", "Filter",
+        Binding("f", "focus('filter')", "Filter offsets",
                 tooltip="Keep the offsets whose name, module or value contains what is typed "
                         "(token, lsasrv, 4B8), and the updates that have one"),
         Binding("escape", "focus('updates')", "List", show=False),
-        Binding("r", "resolve", "Resolve",
-                tooltip="Download and read what is missing for the selected update"),
-        Binding("e", "export", "Export",
-                tooltip="Write the offsets of the selected update to a JSON file here"),
-        Binding("p", "pull(False)", "Pull",
-                tooltip="Download the binaries of the selected update into pulled/"),
-        Binding("P", "pull(True)", "with PDBs", key_display="Shift+P",
-                tooltip="The same, with their PDBs"),
+        Binding("U", "update", "Fetch new Windows updates (slow)", key_display="Shift+U",
+                tooltip="Ask for the Windows updates released since the newest one listed, and "
+                        "read their offsets: the list of every tracked module, then each new "
+                        "Server update package (0.1 to 2 GB each). Seconds when nothing is "
+                        "new, minutes to an hour otherwise"),
         Binding("q", "stop", "Quit"),
-        # Last: it is the one a narrow terminal cuts.
-        Binding("U", "update", "Update all (takes time)", key_display="Shift+U",
-                tooltip="Fetch the updates released since and resolve them: the index of every "
-                        "module, then each new Server update package (0.1 to 2 GB each)"),
+        # The keys of the selected update: the bar gives them lines of their own.
+        Binding("r", "resolve", "Fetch its missing offsets",
+                tooltip="Download the files and PDBs of the selected update that were not "
+                        "read yet, and read the offsets from them"),
+        Binding("e", "export", "Export JSON",
+                tooltip="Write the offsets of the selected update to a JSON file in the "
+                        "folder the TUI was started from"),
+        Binding("p", "pull(False)", "Download tracked binaries",
+                tooltip="Download the files tracked in offsets.toml (ntoskrnl.exe, "
+                        "lsasrv.dll...) as the selected update ships them, into pulled/"),
+        Binding("P", "pull(True)", "Download binaries and PDBs", key_display="Shift+P",
+                tooltip="The same download, with the PDB (debug symbols) of each file"),
     ]
     LIST_KEYS = {"focus", "resolve", "export", "pull", "update", "stop"}
+    UPDATE_KEYS = {"resolve", "export", "pull"}  # they act on the selected update
+    LONG_KEYS = {"resolve", "pull", "update"}  # one at a time: they download
     HINT_SECONDS = {True: 2, False: 5}  # how long "copied" stays, and "may not be copied"
 
     def __init__(self, cfg: Config, db: DB) -> None:
@@ -190,6 +308,7 @@ class Tui(App):
         self.busy = False
         self.ink: dict[str, Style] = {}
         self.stats = ""
+        self.newest = ""  # the day of the newest update listed
         self.told = ("", "")
         self.said = self.hinted = 0
         self.updates_width = 80
@@ -211,7 +330,7 @@ class Tui(App):
                 yield Offsets(id="offsets", cursor_type="row", zebra_stripes=True,
                               cursor_foreground_priority="renderable")
         yield Static(id="status")
-        yield Footer(compact=True)  # one space between keys: they all fit 122 columns
+        yield Keys(id="keys")
         yield Label(id="hint")
 
     def on_mount(self) -> None:
@@ -225,8 +344,32 @@ class Tui(App):
         self.arrange()
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        # In a box these keys are letters: the footer does not offer them there.
-        return not (isinstance(self.focused, Input) and action in self.LIST_KEYS)
+        # In a box these keys are letters: they are not offered there.
+        if isinstance(self.focused, Input) and action in self.LIST_KEYS:
+            return False
+        if action in self.UPDATE_KEYS and self.current is None:  # no update is selected
+            return False
+        if action == "resolve" and not any(lacking(view) for view in self.views):
+            return False  # nothing is missing: the key is offered when a file says so
+        if action in self.LONG_KEYS and self.busy:
+            return None  # shown, and dimmed until the download that is going on ends
+        return True
+
+    def says(self, binding: Binding) -> str:
+        """What the bar says a key does. The one that fetches names the day it fetches from."""
+        if binding.action == "update" and self.newest:
+            return f"Fetch Windows updates after {self.newest} (slow)"
+        return binding.description
+
+    @property
+    def selected_as(self) -> str:
+        """The build number the selected update is listed under."""
+        update = self.current
+        return self.shown_as.get(str(update.id), update.build) if update else ""
+
+    def work_on(self, busy: bool) -> None:
+        self.busy = busy
+        self.refresh_bindings()  # the keys that download are dimmed meanwhile
 
     def arrange(self) -> None:
         # Side by side when both lists fit at full width, stacked below that.
@@ -246,9 +389,11 @@ class Tui(App):
         self.listed = None
         self.show_updates()
         self.say(*self.told)
+        self.query_one(Keys).draw()
 
     def reload(self) -> None:
         self.all_updates = browse.list_updates(self.cfg, self.db)
+        self.newest = max((u.released for u in self.all_updates if u.released), default="")
         self.stats = browse.stats(self.cfg, self.db, brief=True)
         # What was being read was read from the list of before: it is dropped.
         self.lookup = self.listed = self.reading = None
@@ -339,6 +484,7 @@ class Tui(App):
         self.current = update
         self.views = browse.details(self.cfg, self.db, update) if update else []
         self.show_offsets()
+        self.refresh_bindings()  # the bar names the update, and offers r when a file is missing
 
     def show_offsets(self) -> None:
         table = self.query_one("#offsets", DataTable)
@@ -496,25 +642,28 @@ class Tui(App):
         except OSError as exc:
             self.say(f"Export failed: {exc}", "error")
             return
-        self.say(f"Wrote {path}", "ok")
+        self.say(f"Wrote the offsets of {self.current.build} to {path.resolve()}", "ok")
 
     def action_pull(self, with_pdb: bool) -> None:
         if self.current is not None and not self.busy:
-            self.busy = True
-            self.say(f"Downloading binaries for {self.current.build}...", "busy")
+            self.work_on(True)
+            what = "tracked binaries and their PDBs" if with_pdb else "tracked binaries"
+            self.say(f"Downloading the {what} of {self.current.build} into "
+                     f"{Path('pulled') / self.stem(self.current)}/...", "busy")
             self._pull(self.current, with_pdb)
 
     def action_resolve(self) -> None:
         if self.current is not None and not self.busy:
-            self.busy = True
-            self.say(f"Resolving {self.current.build}...", "busy")
+            self.work_on(True)
+            self.say(f"Fetching what {self.current.build} lacks: its files and their PDBs "
+                     "are downloaded, the offsets read from them...", "busy")
             self._resolve(self.current)
 
     def action_update(self) -> None:
         if not self.busy:
-            self.busy = True
-            self.say("Checking for new updates...", "busy")
-            self._update()
+            self.work_on(True)
+            self.say(f"Asking for the Windows updates released since {self.newest}...", "busy")
+            self._update(len(self.all_updates), self.newest)
 
     # Workers use their own DB connection: SQLite connections are per-thread.
 
@@ -530,7 +679,7 @@ class Tui(App):
             out = Path("pulled") / self.stem(update)
             problems: list[str] = []
             files = browse.pull(self.cfg, db, update, out, with_pdb=with_pdb, problems=problems)
-            message = f"{len(files)} files in {out}/"
+            message = f"{len(files)} files downloaded into {out.resolve()}/"
             if problems:
                 message += f"; not downloaded: {'; '.join(problems)}"
                 kind = "ok" if files else "error"
@@ -541,12 +690,17 @@ class Tui(App):
         self.call_from_thread(self._done, message, kind, False)
 
     @work(thread=True)
-    def _update(self) -> None:
+    def _update(self, listed: int, newest: str) -> None:
         db = DB(self.cfg.db_path)
         kind = "ok"
         try:
             tally = sync.everything(self.cfg, db, log=self._log)
-            message = f"Up to date ({resolve.outcome(tally)})"
+            new = len(browse.list_updates(self.cfg, db)) - listed
+            message = (f"{new} new Windows update{'s' if new > 1 else ''} listed" if new > 0 else
+                       f"No Windows update newer than {newest} yet")
+            # New updates can ship files that are known already: then there is none to read.
+            read = resolve.outcome(tally) if sum(tally.values()) else "no new file to read"
+            message += f" ({read})"
         except Exception as exc:
             message, kind = f"Update failed: {exc}", "error"
         finally:
@@ -560,7 +714,8 @@ class Tui(App):
         try:
             pick = lambda updates: [u for u in updates if u.id == update.id]  # noqa: E731
             _, tally = sync.some(self.cfg, db, pick, refresh_index=False, log=self._log)
-            message = f"{update.build}: {resolve.outcome(tally)}"
+            message = (f"{update.build}: {resolve.outcome(tally)}" if sum(tally.values()) else
+                       f"{update.build}: nothing more could be fetched")
         except Exception as exc:
             message, kind = f"Resolve failed: {exc}", "error"
         finally:
@@ -568,9 +723,9 @@ class Tui(App):
         self.call_from_thread(self._done, message, kind, True)
 
     def _done(self, message: str, kind: str, reload: bool) -> None:
-        self.busy = False
         if reload:
             self.reload()
+        self.work_on(False)
         self.say(message, kind)
 
 

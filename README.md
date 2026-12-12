@@ -32,7 +32,7 @@ $ winoffsets                               # the TUI: search and browse (below)
 $ winoffsets update                        # fetch the updates released since
 ```
 
-![The winoffsets TUI: the updates of Server 2022 on top; below, the offsets of the selected one whose name contains "logon"](docs/tui.svg)
+![The winoffsets TUI: the updates of Server 2022 on the left; on the right, the offsets of the selected one whose name contains "logon"](docs/tui.svg)
 
 [Install](#install) |
 [What is tracked right now](#what-is-tracked-right-now) |
@@ -178,25 +178,31 @@ winoffsets history token -m ntoskrnl 2025 --json
 A structure member changes a few times in ten years. The address of a symbol
 changes almost every time its file is rebuilt.
 
-The TUI has the updates on top and the offsets of the selected one below
-(side by side from about 175 columns). `/` searches the updates by build, KB,
-Windows version (`server 2022`) or date (`2025-06`). `f` filters the offsets
-by offset name, module name or value: `token`, `lsasrv`, `0x4B8`. Part of a
-name or of a value is enough: `0xE2`, `E264` and `640` all find 0xE2640. The
-filter stays while you move through the updates, so one offset can be
-followed from build to build. In a box, Enter goes back to the list and
-Escape empties the box.
+The TUI has the updates on the left and the offsets of the selected one on the
+right (below them in a terminal of less than about 175 columns). `/` searches
+the updates by build, KB, Windows version (`server 2022`) or date (`2025-06`).
+`f` filters the offsets by offset name, module name or value: `token`,
+`lsasrv`, `0x4B8`. Part of a name or of a value is enough: `0xE2`, `E264` and
+`640` all find 0xE2640. The filter stays while you move through the updates,
+so one offset can be followed from build to build. In a box, Enter goes back
+to the list and Escape empties the box.
 
 The filter also limits the list of updates to those in which it finds
 something. `0x4B8` lists the updates that have a value starting with 4B8, and
 `token 0x4B8` those in which a name containing "token" has one. Typed without
 `0x`, `4B8` is looked for anywhere in a value.
 
-In the list: arrows to move, `r` resolves the selected update, `e` exports it
-as JSON, `p` and `Shift+P` download its binaries (`Shift+P` with the PDBs),
-`q` quits. `Shift+U` updates everything, as `winoffsets update` does: it reads
-the index of every module again and downloads each new Server update package,
-so it takes time. Tab goes to the next part of the screen.
+The bar at the bottom says what each key does. The keys of the selected update
+are on a line of their own, which starts with its build number.
+
+In the list: arrows to move, `e` exports the selected update as JSON, `p`
+downloads its binaries, those of the modules tracked in `offsets.toml`, and
+`Shift+P` their PDBs with them, `q` quits. `r` is offered when a file of the
+update was not read yet: it downloads the file and its PDB and reads the
+offsets. `Shift+U` fetches the Windows updates released since the newest one
+listed, as `winoffsets update` does: it reads the index of every module again
+and downloads each new Server update package, so it can take time. Tab goes
+to the next part of the screen.
 
 A click on an offset copies its value, and so does Enter once the offsets
 have the focus. The copy goes through `wl-copy`, `xclip`, `xsel`, `pbcopy` or
