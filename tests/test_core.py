@@ -1129,14 +1129,14 @@ class CommandLineTests(Fixture):
 
 class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
     @contextlib.asynccontextmanager
-    async def opened(self, width=100, values=(2, 3)):
+    async def opened(self, width=100, values=(2, 3), height=30):
         digest = self.cfg.modules["demo.dll"].digest
         for sha, value in zip("bc", values):  # the release media ("a") stays unresolved
             self.db.save_result(sha * 64, "ok", None, digest, None,
                                 [("Plain", "symbol", value, None, "pdb"),
                                  ("_S.Member", "field", 8, None, "scan")])
         app = tui.Tui(self.cfg, self.db)
-        async with app.run_test(size=(width, 30)) as pilot:
+        async with app.run_test(size=(width, height)) as pilot:
             await self.settled(app, pilot)
             yield app, pilot
 
@@ -1176,6 +1176,22 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.offsets(app), [["demo.dll  10.0.19041.900", "", ""],
                                                  ["Plain", "0x3", "pdb"],
                                                  ["_S.Member", "0x8", "pattern"]])
+
+    async def test_the_selected_update_stays_in_view_when_the_stacked_list_scrolls(self):
+        # A screen short enough for the list of four updates to scroll in its pane.
+        async with self.opened(100, height=20) as (app, pilot):
+            table, pane = app.query_one("#updates"), app.query_one("#updates-pane")
+            self.assertTrue(app.query_one("#panes").has_class("stacked"))
+            # The list ends where its pane ends, and does not show all four at once.
+            self.assertLessEqual(table.region.bottom, pane.region.bottom)
+            self.assertLess(table.size.height - 1, table.row_count)
+            for kb in ("KB2", "KB1", "BASE"):
+                await pilot.press("down")
+                await pilot.pause()
+                self.assertEqual(app.current.kb, kb)
+                # The header, then the rows from the one the list is scrolled to.
+                line = table.region.y + 1 + table.cursor_row - round(table.scroll_y)
+                self.assertTrue(table.region.y < line < pane.region.bottom, (kb, line))
 
     async def test_lists_are_side_by_side_on_a_wide_terminal(self):
         async with self.opened(200) as (app, _):

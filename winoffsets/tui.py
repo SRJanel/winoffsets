@@ -223,6 +223,10 @@ class Tui(App):
     #offsets-pane { width: 1fr; border-left: solid $panel; }
     #panes.stacked { layout: vertical; }
     #panes.stacked #updates-pane { height: auto; max-height: 40%; }
+    /* Docked, the search line is not part of the height the list may take. Counted in it,
+       the list was a line taller than its pane, and the selected update went under the
+       edge once the list scrolled. */
+    #panes.stacked #updates-pane .prompt { dock: top; }
     #panes.stacked #updates { height: auto; max-height: 100%; }
     #panes.stacked #offsets-pane { height: 1fr; border-left: none; }
     .prompt { height: 1; }
