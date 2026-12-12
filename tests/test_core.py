@@ -1198,6 +1198,18 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one("#panes").has_class("stacked"))
             self.assertEqual(len(self.offsets(app)), 3)
 
+    async def test_the_layout_is_the_one_of_the_size_the_terminal_has_now(self):
+        # As a zoom in then out: the lists were arranged for the size of one resize before.
+        async with self.opened(200) as (app, pilot):
+            panes, bar = app.query_one("#panes"), app.query_one("#keys")
+            for width, stacked in ((100, True), (200, False), (100, True), (100, True)):
+                await pilot.resize_terminal(width, 30)
+                await pilot.pause()
+                self.assertEqual(panes.has_class("stacked"), stacked, width)
+                # The keys are laid out for that width too.
+                self.assertLessEqual(max(map(len, str(bar.render()).split("\n"))), width - 2)
+                self.assertEqual(len(self.keys(app)), 4 if stacked else 2)
+
     async def test_a_build_typed_in_the_search_is_the_one_listed(self):
         async with self.opened() as (app, pilot):
             await pilot.press("/", *"19045.900")

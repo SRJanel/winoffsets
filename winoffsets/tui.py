@@ -344,8 +344,10 @@ class Tui(App):
         self.say()
         self.query_one("#updates").focus()
 
-    def on_resize(self) -> None:
-        self.arrange()
+    def on_resize(self, event: events.Resize) -> None:
+        # The size the event brings: the app's own is still the one of before here, and
+        # the layout would be one resize late.
+        self.arrange(event.size.width)
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # In a box these keys are letters: they are not offered there.
@@ -375,9 +377,9 @@ class Tui(App):
         self.busy = busy
         self.refresh_bindings()  # the keys that download are dimmed meanwhile
 
-    def arrange(self) -> None:
+    def arrange(self, width: int | None = None) -> None:
         # Side by side when both lists fit at full width, stacked below that.
-        stacked = self.size.width < self.updates_width + 90
+        stacked = (self.size.width if width is None else width) < self.updates_width + 90
         self.query_one("#panes").set_class(stacked, "stacked")
         self.query_one("#updates-pane").styles.width = "1fr" if stacked else self.updates_width
 
