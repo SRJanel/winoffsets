@@ -254,9 +254,73 @@ class IndexTests(Fixture):
         self.assertEqual(len(self.db.pending({"demo.dll": "y"})), 2)
 
 
+    def number(self, update):
+        return tuple(self.db.conn.execute(
+            "SELECT ubr, listed_ubr FROM updates WHERE kb = ?", (update,)).fetchone())
+
+    def test_an_update_takes_the_number_of_its_files_when_its_list_gives_a_lower_one(self):
+        # Released again with new files, under the number its article had the first time.
+        listing = {"f" * 64: entry("10.0.19041.953", 5,
+                                   {"2004": {"KB5": kb("19041.950", "2021-04-13")}})}
+        index.ingest(self.cfg, self.db, "demo.dll", listing)
+        self.assertEqual(self.number("KB5"), (950, None))
+        self.assertEqual(self.db.renumber(), [(19041, 950, 953, "KB5")])
+        self.assertEqual(self.number("KB5"), (953, 950))
+        # The index is read again at every update: that does not take the number back,
+        # and the update is not renumbered a second time.
+        index.ingest(self.cfg, self.db, "demo.dll", listing)
+        self.assertEqual((self.number("KB5"), self.db.renumber()), ((953, 950), []))
+        # The day the index gives another number than it did, it is believed again.
+        listing["f" * 64]["windowsVersions"]["2004"]["KB5"] = kb("19041.953", "2021-04-13")
+        index.ingest(self.cfg, self.db, "demo.dll", listing)
+        self.assertEqual((self.number("KB5"), self.db.renumber()), ((953, None), []))
+        # An update whose files are older than itself keeps its number: most are.
+        self.assertEqual((self.number("KB2"), self.number("KB3")), ((700, None), (900, None)))
+
+    def test_a_file_that_would_carry_an_update_past_the_next_one_renumbers_nothing(self):
+        first = {"2004": {"KB1": kb("19041.500", "2020-09-08")}}  # KB2 is 19041.700
+        # A file stamped 700 under KB1 is a file listed under the wrong update, not the
+        # proof that KB1 is 700. Nor does a file of another build line say anything.
+        index.ingest(self.cfg, self.db, "other.dll", {"f" * 64: entry("10.0.19041.700", 5, first)})
+        index.ingest(self.cfg, self.db, "third.dll", {"9" * 64: entry("10.0.22621.650", 6, first)})
+        self.assertEqual((self.db.renumber(), self.number("KB1")), ([], (500, None)))
+        # Such a file does not silence the others: one stamped 508 makes KB1 19041.508.
+        index.ingest(self.cfg, self.db, "more.dll", {"8" * 64: entry("10.0.19041.508", 7, first)})
+        self.assertEqual((self.db.renumber(), self.number("KB1")),
+                         ([(19041, 500, 508, "KB1")], (508, 500)))
+
+    def test_an_update_known_twice_takes_the_number_under_both_names(self):
+        # KB1 through the index, and as a Server update read from its package, which
+        # names the version of what it ships.
+        self.db.upsert_binary("f" * 64, "other.dll", None, None, None, None)
+        twice = self.db.upsert_update(19041, 500, "KB1", "server", "2020-09-08")
+        self.db.link(twice, "other.dll", "f" * 64, exact=False, shipped_version="10.0.19041.503")
+        self.assertEqual(self.db.renumber(), [(19041, 500, 503, "KB1")])
+        self.assertEqual([tuple(row) for row in self.db.conn.execute(
+            "SELECT label, ubr, listed_ubr FROM updates WHERE kb = 'KB1' ORDER BY label"
+        )], [("2004", 503, 500), ("server", 503, 500)])
+
+
 class BrowseTests(Fixture):
     def find(self, text):
         return browse.search(browse.list_updates(self.cfg, self.db), text)
+
+    def test_a_renumbered_update_is_found_by_both_numbers_and_says_why_it_has_two(self):
+        self.db.upsert_binary("f" * 64, "other.dll", "10.0.19041.903", 5, 1, 1)
+        self.db.link(self.db.upsert_update(19041, 900, "KB3", "22H2", "2021-03-09"),
+                     "other.dll", "f" * 64)
+        self.db.renumber()
+        for typed in ("19045.903", "19041.903", "19045.900", "19041.900", "kb3"):
+            (found,) = browse.find(browse.list_updates(self.cfg, self.db), typed)
+            self.assertEqual((found.kb, found.build, browse.builds(self.cfg, found)),
+                             ("KB3", "19041.903", ["19041.903", "19045.903"]), typed)
+        # The number of the list is given as the build that was asked for is written.
+        self.assertEqual(browse.listed_as(self.cfg, found, "19045.903"),
+                         "Winbindex has this update as 19045.900. It ships files stamped "
+                         "10.0.19041.903, and no update ships a file newer than itself.")
+        (other,) = self.find("kb1")
+        self.assertEqual((other.listed_ubr, browse.listed_as(self.cfg, other, "19041.500")),
+                         (None, ""))
 
     def test_search_by_kb_build_edition_and_date(self):
         self.assertEqual([u.kb for u in self.find("kb3")], ["KB3"])
@@ -845,6 +909,22 @@ class CommandLineTests(Fixture):
         ])
         self.assertIn("  Plain                                        0x3          pdb", out)
 
+    def test_a_renumbered_update_is_shown_under_the_number_of_its_files_and_says_so(self):
+        db = DB(self.cfg.db_path)
+        db.upsert_binary("f" * 64, "other.dll", "10.0.19041.903", 5, 1, 1)
+        db.link(db.upsert_update(19041, 900, "KB3", "22H2", "2021-03-09"), "other.dll", "f" * 64)
+        db.renumber()
+        db.close()
+        for typed in ("19045.903", "19045.900", "KB3"):  # the number of the list finds it too
+            _, out, _ = self.run_cli(typed, "-n", "plain")
+            self.assertEqual(out.splitlines()[:3], [
+                "19045.903  KB3  2021-03-09  Windows 10 2004 - 22H2",
+                "Same update and files as 19041.903. The files are stamped 10.0.19041, not 19045.",
+                "Winbindex has this update as 19045.900. It ships files stamped 10.0.19041.903, "
+                "and no update ships a file newer than itself.",
+            ], typed)
+        self.assertNotIn("Winbindex has", self.run_cli("19041.500")[1])
+
     def test_json_keeps_what_was_asked_for(self):
         _, out, _ = self.run_cli("19045.900", "-n", "member", "--json")
         data = json.loads(out)
@@ -1219,6 +1299,21 @@ class TuiTests(Fixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(app.query_one("#same").render()),
                              "Same update and files as 19041.900. The files are stamped "
                              "10.0.19041, not 19045.")
+
+    async def test_a_renumbered_update_says_under_its_title_the_number_its_list_gives(self):
+        self.db.upsert_binary("f" * 64, "other.dll", "10.0.19041.903", 5, 1, 1)
+        self.db.link(self.db.upsert_update(19041, 900, "KB3", "22H2", "2021-03-09"),
+                     "other.dll", "f" * 64)
+        self.db.renumber()
+        async with self.opened() as (app, pilot):
+            await pilot.press("/", *"19045.900")  # as its article calls it
+            await pilot.pause()
+            self.assertEqual(str(app.query_one("#updates").get_row_at(0)[0]), "19041.903")
+            self.assertEqual(str(app.query_one("#same").render()),
+                             "Same update and files as 19045.903. The files are stamped "
+                             "10.0.19041. Winbindex has this update as 19041.900. It ships "
+                             "files stamped 10.0.19041.903, and no update ships a file newer "
+                             "than itself.")
 
     async def test_the_line_on_equal_builds_is_wrapped_not_cut_on_a_narrow_terminal(self):
         async with self.opened(60) as (app, pilot):

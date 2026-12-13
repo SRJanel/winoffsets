@@ -98,6 +98,10 @@ class DB:
         if "shipped_version" not in columns:
             # Version the update package names for the file, when read from a package.
             self.conn.execute("ALTER TABLE update_files ADD COLUMN shipped_version TEXT")
+        if "listed_ubr" not in {r[1] for r in self.conn.execute("PRAGMA table_info(updates)")}:
+            # The number its list gives an update that took the higher one of its files
+            # (see renumber).  NULL: the update has the number of its list.
+            self.conn.execute("ALTER TABLE updates ADD COLUMN listed_ubr INTEGER")
         if self.conn.execute("PRAGMA user_version").fetchone()[0] < 1:
             # Until then a file whose PDB was missing was stored as resolved when a byte
             # pattern was tried on it: it looked complete, and was never asked for again.
@@ -129,16 +133,67 @@ class DB:
     def upsert_update(
         self, line: int, ubr: int | None, kb: str, label: str, released: str | None
     ) -> int:
+        # An update that took the number of its files keeps it for as long as its list
+        # gives the number it gave then. (Every value on the right is the one of before.)
+        renumbered = "listed_ubr IS NOT NULL AND listed_ubr = excluded.ubr"
         self.conn.execute(
             "INSERT INTO updates (line, ubr, kb, label, released) VALUES (?,?,?,?,?) "
             "ON CONFLICT (line, kb, label) DO UPDATE SET "
-            "ubr = excluded.ubr, released = COALESCE(excluded.released, released)",
+            f"ubr = CASE WHEN {renumbered} THEN ubr ELSE excluded.ubr END, "
+            f"listed_ubr = CASE WHEN {renumbered} THEN listed_ubr END, "
+            "released = COALESCE(excluded.released, released)",
             (line, ubr, kb, label, released),
         )
         return self.conn.execute(
             "SELECT id FROM updates WHERE line = ? AND kb = ? AND label = ?",
             (line, kb, label),
         ).fetchone()[0]
+
+    def renumber(self) -> list[tuple[int, int, int, str]]:
+        """Give an update the number of its files where its list gives a lower one.
+
+        An update ships no file newer than itself: one that has a file stamped
+        10.0.17763.2213 is not 17763.2210, whatever its list says. (Winbindex has
+        the number the title of Microsoft's article gives, and that title can stay
+        as it was when the update is released again.) The number of the list is
+        kept in ``listed_ubr``: the update is still found by it.
+
+        A file stamped with the number of the next update of the line, or with a
+        higher one, proves nothing of the kind: it is rather a file listed under
+        the wrong update, and no update moves past another. Such a file is left
+        out, and the others of the update are still heard.
+
+        Returns ``(line, number of the list, number of the files, KB)`` for each
+        update renumbered by this call.
+        """
+        stamped: dict[tuple[int, str], set[int]] = {}
+        for line, kb, *versions in self.conn.execute(
+            "SELECT u.line, u.kb, b.version, f.shipped_version FROM updates u "
+            "JOIN update_files f ON f.update_id = u.id JOIN binaries b ON b.sha256 = f.sha256 "
+            "WHERE u.ubr IS NOT NULL"
+        ):
+            for numbers in map(version_key, versions):
+                if len(numbers) >= 4 and numbers[2] == line:
+                    stamped.setdefault((line, kb), set()).add(numbers[3])
+        moved = []
+        with self.conn:
+            # One KB can be known twice, from the index and from a Server package: it is
+            # one update, and both take the number.
+            for line, kb, ubr in self.conn.execute(
+                "SELECT line, kb, MIN(ubr) FROM updates WHERE ubr IS NOT NULL GROUP BY line, kb"
+            ).fetchall():
+                following = self.conn.execute(
+                    "SELECT MIN(ubr) FROM updates WHERE line = ? AND kb != ? AND ubr > ?",
+                    (line, kb, ubr)).fetchone()[0]
+                files = max((number for number in stamped.get((line, kb), ())
+                             if following is None or number < following), default=0)
+                if files <= ubr:
+                    continue
+                self.conn.execute(
+                    "UPDATE updates SET listed_ubr = COALESCE(listed_ubr, ubr), ubr = ? "
+                    "WHERE line = ? AND kb = ? AND ubr < ?", (files, line, kb, files))
+                moved.append((line, ubr, files, kb))
+        return moved
 
     def upsert_binary(
         self,

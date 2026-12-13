@@ -137,6 +137,7 @@ What the output tells you besides the values:
 | `Windows 10 1809 / Server 2019` | Both versions get this update: it is on the list Microsoft publishes for the Server version. Server 2016, 2019 and 2025 have the build number of a client version, but they do not get all of its updates, and some are for them alone. An update is named after the versions that get it: 26100.10248 is `Windows 11 24H2 - 26H2`, 26100.34029 is `Windows Server 2025`. |
 | `The files are stamped 10.0.19041, not 19045.` | The version number written in each file (Explorer: Properties, Details, File version) starts with 10.0.19041, while `winver` on that machine shows 19045. Tools that go by the file version need 19041: EDRSandblast's row for this kernel is `ntoskrnl_19041-5965.exe`. |
 | A file version below the build | The update did not rebuild that file. 19045.5965 runs `wdigest.dll` 10.0.19041.5915. |
+| `Winbindex has this update as 17763.2210. ...` | Winbindex lists the update under a lower build number than the one stamped in files the update ships, and no update ships a file newer than itself. It is listed here under the number of its files, 17763.2213, and is found by either. Six updates are in this case; for each, Microsoft's release information page gives the number of the files. |
 | `[this update does not replace it; file from ...]` | The update does not contain the file. What is on disk is the one from the earlier update named, or from the installation media. |
 | `[read from a twin: same timestamp and size as this file]` | The exact file this update installs is not on Microsoft's symbol server. The server keeps one file per timestamp and size and gave another build of it, and the values were read from that one. See [Twin files](#twin-files). |
 | `pdb` or `pattern` | Read from the PDB, or located by a byte pattern because the PDB is not published. |
@@ -470,7 +471,9 @@ read again when you ask for a build, or all at once by `winoffsets update`.
    Catalog and from the installation ISO. Windows 10 1709 has two
    `win32k.sys`, installed by two components, and 72 of its updates list
    both: the one kept is the one of the component the first release of the
-   version installs it with.
+   version installs it with. An update has the build number its list gives
+   it, unless a file it ships is stamped with a higher one: then it has that
+   one.
 2. The file and its PDB are downloaded from the Microsoft symbol server into
    `cache/`.
 3. The offsets are read from the PDB that the file itself references. A name
@@ -566,6 +569,13 @@ section (`llvm-pdbutil dump -section-headers`) to get the RVA.
   same hole for `fltmgr.sys` on its first three updates.
 - KB5005104 (20348.202) has no x64 package in the Update Catalog. The build
   is listed without values: what it ships is not known.
+- KB5071959 (19045.6466, November 2025) and KB5134134 (28000.3237, October
+  2026), two out-of-band updates on Microsoft's release information pages,
+  are not in Winbindex. Those builds are not listed.
+- A build number is as good as its list. KB4457141 is 15063.1358 and
+  KB4601331 is 10240.18842 here, as Winbindex and the titles of Microsoft's
+  articles have them; Microsoft's release information page says 15063.1356
+  and 10240.18841, and the files do not tell which is right.
 - Six Server kernels (five on 23H2, one on 2022) have the version the update
   package announces and another hash, for a reason that is not known. They
   are flagged `verified = 0`.

@@ -38,6 +38,23 @@ def _intro(cfg: Config, log) -> bool:
     return servers
 
 
+def _renumber(db: DB, log) -> bool:
+    """Give the updates the number of their files where their list gave a lower one, and
+    say which. It comes last: the newest files have their version read from the files."""
+    moved = db.renumber()
+    if moved:
+        one = len(moved) == 1
+        width = max(len(f"{line}.{files}") for line, _, files, _ in moved)
+        log(f"{len(moved)} update{' takes' if one else 's take'} the number of "
+            f"{'its' if one else 'their'} files, higher than the one "
+            f"{'it was' if one else 'they were'} listed under:\n"
+            + "".join(f"  {f'{line}.{files}':<{width}}  {kb}  (listed as {line}.{listed})\n"
+                      for line, listed, files, kb in moved)
+            + "  No update ships a file newer than itself: a file stamped with the higher\n"
+              "  number makes it the update's. The update is still found by the lower one.")
+    return bool(moved)
+
+
 def everything(cfg: Config, db: DB, *, retry: bool = False, workers: int = 6,
                resolve_offsets: bool = True, log=print) -> dict[str, int]:
     """Index every update and resolve every binary that needs it."""
@@ -47,10 +64,11 @@ def everything(cfg: Config, db: DB, *, retry: bool = False, workers: int = 6,
         log(SERVERS)
     catalog.sync(cfg, db, log=log, retry=retry)
     media.sync(cfg, db, log=log)
-    if not resolve_offsets:
-        return {}
-    tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log)
-    resolve.fill_versions(cfg, db, log=log)
+    tally = {}
+    if resolve_offsets:
+        tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log)
+        resolve.fill_versions(cfg, db, log=log)
+    _renumber(db, log)
     return tally
 
 
@@ -90,12 +108,15 @@ def some(cfg: Config, db: DB, pick: Callable[[list[browse.Update]], list[browse.
     lacking = {u.label for u in chosen
                if any(not v.sha256 for v in browse.details(cfg, db, u))}
     media.sync(cfg, db, log=log, labels=lacking)
-    if not resolve_offsets:
-        return chosen, {}
-    shas = browse.binaries_of(cfg, db, chosen)
-    tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log, only=shas)
-    # The index lists the newest files without their version: it is read from the files.
-    resolve.fill_versions(cfg, db, log=log, only=shas)
+    tally = {}
+    if resolve_offsets:
+        shas = browse.binaries_of(cfg, db, chosen)
+        tally = resolve.resolve_all(cfg, db, retry=retry, workers=workers, log=log, only=shas)
+        # The index lists the newest files without their version: it is read from the files.
+        resolve.fill_versions(cfg, db, log=log, only=shas)
+    if _renumber(db, log):  # what was chosen is shown by its number: the one it has now
+        now = {u.id: u for u in browse.list_updates(cfg, db)}
+        chosen = [now.get(u.id, u) for u in chosen]
     return chosen, tally
 
 

@@ -519,7 +519,8 @@ class Tui(App):
                                     if "0x" in searched.lower() else ""))
             return
         shown_as = self.shown_as.get(str(update.id), update.build)
-        equal = browse.same_as(self.cfg, update, shown_as)
+        equal = " ".join(filter(None, (browse.same_as(self.cfg, update, shown_as),
+                                       browse.listed_as(self.cfg, update, shown_as))))
         same.set_class(bool(equal), "shown")
         same.update(Text(equal))
 

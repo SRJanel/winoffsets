@@ -29,6 +29,7 @@ class Update:
     edition: str  # Windows versions the update applies to
     haystack: str  # lower-case text the search box matches against
     versions: tuple[str, ...] = ()  # the same one by one: 'the newest of each' goes by these
+    listed_ubr: int | None = None  # the lower number its list gives it, if it has its files'
 
     @property
     def build(self) -> str:
@@ -81,6 +82,8 @@ def list_updates(cfg: Config, db: DB) -> list[Update]:
     updates = []
     for row in db.updates():
         own = cfg.edition(row["label"])
+        # (A database of before this number was kept, and that cannot be written, lacks it.)
+        listed_ubr = row["listed_ubr"] if "listed_ubr" in row.keys() else None
         words = [row["kb"], row["label"], row["released"] or ""]
         versions: tuple[str, ...] = ()
         if row["ubr"] is None:
@@ -101,11 +104,13 @@ def list_updates(cfg: Config, db: DB) -> list[Update]:
             words.append(str(row["line"]))
             for e in (*client, *servers):
                 words += [e.name, e.label]
-            words += [f"{b}.{row['ubr']}" for b in {row["line"], *(e.build for e in client)}]
+            # Found by the number of its list as well, when it has the one of its files.
+            words += [f"{b}.{ubr}" for b in {row["line"], *(e.build for e in client)}
+                      for ubr in (row["ubr"], listed_ubr) if ubr is not None]
         updates.append(
             Update(
                 row["id"], row["line"], row["ubr"], row["kb"], row["label"],
-                row["released"] or "", name, " | ".join(words).lower(), versions,
+                row["released"] or "", name, " | ".join(words).lower(), versions, listed_ubr,
             )
         )
     return _merge_rereleases(db, updates, {e.label for e in cfg.editions if e.catalog_title})
@@ -503,6 +508,17 @@ def same_as(cfg: Config, update: Update, shown_as: str) -> str:
     stamped = f"The files are stamped 10.0.{update.line}"
     return (f"Same update and files as {', '.join(b for b in same if b != shown_as)}. "
             + (f"{stamped}." if asked == str(update.line) else f"{stamped}, not {asked}."))
+
+
+def listed_as(cfg: Config, update: Update, shown_as: str) -> str:
+    """What to say of an update that has the number of its files, or '' when it has its list's."""
+    if update.listed_ubr is None:
+        return ""
+    own = cfg.edition(update.label)
+    source = "Microsoft's list" if own and own.catalog_title else "Winbindex"
+    return (f"{source} has this update as {shown_as.split('.')[0]}.{update.listed_ubr}. It ships "
+            f"files stamped 10.0.{update.line}.{update.ubr}, and no update ships a file newer "
+            "than itself.")
 
 
 def label(cfg: Config, update: Update) -> str:

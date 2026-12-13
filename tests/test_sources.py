@@ -1426,6 +1426,37 @@ class SyncTests(Server):
         self.assertEqual([name for name, _ in self.calls],
                          ["index.sync", "catalog.sync", "media.sync"])
 
+    def test_the_number_the_files_give_an_update_is_settled_last_and_said(self):
+        # Listed as 20348.230 with a file stamped 233. It is looked at once the files were
+        # read: the newest ones are listed without their version.
+        self.db.upsert_binary("a" * 64, "demo.dll", "10.0.20348.233", 1, 1, 1)
+        self.db.link(self.db.upsert_update(20348, 230, "KB5005575", "server-2022", "2021-09-14"),
+                     "demo.dll", "a" * 64)
+        self.db.conn.commit()
+        said: list[str] = []
+        chosen, _ = sync.some(self.cfg, self.db, lambda ups: ups, refresh_index=False,
+                              log=said.append)
+        self.assertEqual(self.calls[-1][0], "resolve.fill_versions")
+        self.assertEqual(said, [
+            "1 update takes the number of its files, higher than the one it was listed under:\n"
+            "  20348.233  KB5005575  (listed as 20348.230)\n"
+            "  No update ships a file newer than itself: a file stamped with the higher\n"
+            "  number makes it the update's. The update is still found by the lower one."])
+        # What was chosen is returned as it is listed from now on.
+        self.assertEqual([u.build for u in chosen], ["20348.233"])
+        self.assertEqual(browse.listed_as(self.cfg, chosen[0], "20348.233"),
+                         "Microsoft's list has this update as 20348.230. It ships files stamped "
+                         "10.0.20348.233, and no update ships a file newer than itself.")
+        # Said once: the next update finds nothing to renumber, offsets read or not.
+        for run in (lambda: sync.everything(self.cfg, self.db, log=said.append),
+                    lambda: sync.everything(self.cfg, self.db, resolve_offsets=False,
+                                            log=said.append)):
+            said.clear()
+            run()
+            self.assertEqual([text.splitlines()[0] for text in said], [
+                "Windows 10 and 11: reading which updates exist and which files they install...",
+                "Windows Server: reading which updates exist..."])
+
     def test_an_update_says_what_it_reads_from_where_and_what_its_numbers_are(self):
         # The lines of a step are numbers: what they count and where they come from is
         # said above them, for nobody to have to look it up.

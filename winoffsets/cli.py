@@ -294,6 +294,8 @@ def cmd_show(cfg: Config, db: DB, args: argparse.Namespace) -> int:
     print("  ".join(part for part in (asked, update.kb, update.released, update.edition) if part))
     if len(same) > 1:
         print(browse.same_as(cfg, update, asked))
+    if update.listed_ubr is not None:
+        print(browse.listed_as(cfg, update, asked))
     if untracked:
         print(f"\n{untracked}", file=sys.stderr)
         return 1
