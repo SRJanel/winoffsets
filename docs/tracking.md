@@ -60,7 +60,9 @@ samsrv.dll  10.0.26100.4202
 ```
 
 The name is the file name in `System32` or `System32\drivers`. It works for
-any file Microsoft publishes symbols for.
+any file Microsoft publishes a PDB for. A file without a PDB gets the symbols
+you write a byte pattern for, and nothing else:
+[see below](#builds-whose-pdb-is-not-published-yet).
 
 ### Structure members
 
@@ -128,6 +130,13 @@ Otherwise nothing is stored. The value is then shown as `pattern` instead of
 compares. Run it after writing one. With the patterns shipped (12 symbols in
 9 modules) no build gets a wrong address, and one `kerberos.dll` out of 584
 is matched by none.
+
+A module whose PDB Microsoft never publishes is tracked the same way, with
+`scan` blocks and no `symbols`. Three things differ. `winoffsets scans` has
+no PDB to compare such a pattern with: check it yourself. `winoffsets status`
+counts these files as not resolved, because their PDB is asked for again with
+`--retry`. And a file that names no PDB at all is reported as an error: its
+patterns are not tried.
 
 ### A new Windows version
 

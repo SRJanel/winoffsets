@@ -235,11 +235,13 @@ samsrv.dll  10.0.26100.4202
   SampDefinedDomainsCount                      0xDA5E8      pdb
 ```
 
-It works for any module Microsoft publishes a PDB for. Only the build you ask
-for is read; `winoffsets update` reads them all, in about an hour for a new
-module. A new name in a module already tracked, structure members, C++ names,
-byte patterns, new Windows versions: see
-[Tracking more](docs/tracking.md).
+It works for any module Microsoft publishes a PDB for. Without a PDB, a symbol
+can still be located by
+[a byte pattern you write](docs/tracking.md#builds-whose-pdb-is-not-published-yet):
+its value is then marked `pattern`. Only the build you ask for is read;
+`winoffsets update` reads them all, in about an hour for a new module. A new
+name in a module already tracked, structure members, C++ names, byte
+patterns, new Windows versions: see [Tracking more](docs/tracking.md).
 
 ### Get the new updates
 
