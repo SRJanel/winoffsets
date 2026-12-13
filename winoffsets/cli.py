@@ -480,21 +480,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--out", default="pulled")
     p.set_defaults(func=cmd_pull)
 
-    p = sub.add_parser("export", help="export offsets as CSV or JSON")
+    p = sub.add_parser("export", help="export offsets as CSV, JSON or EDRSandblast files")
     p.add_argument("terms", nargs="*", help="optional search terms to limit the export")
     p.add_argument("-f", "--format", choices=("csv", "json", "edrsandblast"), default="csv",
                    help="edrsandblast: the four offset files EDRSandblast reads")
     p.add_argument("-o", "--out", help="output file (a folder for edrsandblast)")
     p.set_defaults(func=cmd_export)
 
-    # Maintenance commands: kept out of the command list.
-    p = sub.add_parser("publish")
+    p = sub.add_parser("scans", help="check the byte patterns on the builds that have a PDB")
+    p.set_defaults(func=cmd_scans)
+
+    p = sub.add_parser("publish", help="write all the files of a release into export/")
     p.add_argument("-o", "--out", default="export", help="output folder (default: export)")
     p.set_defaults(func=cmd_publish)
 
-    p = sub.add_parser("scans")
-    p.set_defaults(func=cmd_scans)
-
+    # The same as no argument at all, which the help says first: kept out of the command list.
     sub.add_parser("tui").set_defaults(func=cmd_tui)
 
     argv = list(sys.argv[1:] if argv is None else argv)
